@@ -4,6 +4,7 @@ dependencies {
     implementation(libs.morphe.extensions.library)
     implementation(project(":extensions:shared:library"))
     compileOnly(libs.annotation)
+    testImplementation("junit:junit:4.13.2")
 }
 
 // The problem report's server, set when the bundle is built and never committed: the Gradle
@@ -69,6 +70,7 @@ configure<ApplicationExtension> {
     }
 
     buildFeatures {
+        aidl = true
         buildConfig = true
     }
 

@@ -4,6 +4,9 @@
 -keep class app.morphe.** {
   *;
 }
+-keep class com.gl.mapbridge.** {
+  *;
+}
 -keep class com.google.** {
   *;
 }

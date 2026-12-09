@@ -42,6 +42,10 @@ Google Maps Automotive on a BYD DiLink 3 head unit (Android 10) with [MicroG-RE 
 
 Most features have a row in Maps' Settings. The GL Launcher integration keeps the custom quick actions and numeric arrival range by default. **Home and Work shortcuts** and **Battery icon** are optional because they can change those displays. **Floating Maps window** is also optional so the Launcher can host the map pane. **Android 9 (API 28)** and **Search card starts collapsed** remain optional.
 
+## GL Launcher Bridge preview
+
+Enable the optional **GL Map Bridge** patch to add the v1 Binder endpoint. It accepts only the verified production GL Launcher signing certificate. Search returns `NOT_READY` and route sync is off pending verification of the Maps data hooks.
+
 ## Upstream testing
 
 The upstream release was tested on a BYD Dolphin (DiLink 3.0, Android 10) with MicroG-RE 7.3.0.
@@ -99,7 +103,7 @@ Reports leave out your location, e-mail, VIN and push tokens, and are deleted af
 ## Patches list
 
 <!-- PATCHES_START -->
-[v0.2.2](https://github.com/fangkampanat/google-maps-automotive-patches/releases/tag/v0.2.2) · 22 patches
+[v0.2.2](https://github.com/fangkampanat/google-maps-automotive-patches/releases/tag/v0.2.2) · 23 patches
 
 Eligible versions: Any version.
 
@@ -115,6 +119,7 @@ Eligible versions: Any version.
 | Battery icon | Shows the battery on arrival and at chargers as a horizontal battery with the percentage inside, green, yellow or red by level, where Maps shows the percentage beside its battery icon (guidance card, stops, search results). On BYD the map also shows the car's speed and battery. A Battery icon row in Settings switches back to Maps' icon or turns the speed and battery off. |  |
 | EV battery icon colors | Colors the EV arrival/charge battery icon by percentage: green (>= 50%), yellow (21-49%), red (<= 20%). |  |
 | Floating Maps window | Shows the next turn, the map and the arrival time in a small window at the bottom right during guidance, when the camera, another app or Home covers Maps. Tap the window to open Maps; drag it to move it, or drag its top-left corner to resize it. On BYD it shows only in D; after P, R or N it comes back after 30 s in D. It needs "Display over other apps"; its Settings row opens that page, turns the window on or off, keeps it off Home and sets its size and opacity. |  |
+| GL Map Bridge | Exposes the certificate-verified GL Launcher Binder v1 endpoint. Maps search and route sync stay unavailable until the target APK's data hooks are verified. |  |
 | Google Maps Automotive for MicroG-RE | Runs Google Maps for Android Automotive on Android 10 with MicroG-RE 7.3.0, named "Maps" unless the App name option says otherwise. Adds display size, language, driver side and day/night color settings, a problem report, an update check and a safe mode. The cluster map uses the main map's colors and satellite layer. | • App name |
 | Google account switch | Choose which Google account in MicroG-RE Maps uses, in a Google account row in Settings. Another app signed with your key, or adb, can switch it with the broadcast app.morphe.mapsautomotive.SWITCH_ACCOUNT sent to Maps' package. |  |
 | Home and Work shortcuts | Turns the third and fourth icons under the search box into Home and Work, but keeps a charging or gas station icon there. Tap Home or Work to start the route to the place saved in your Google account. |  |
