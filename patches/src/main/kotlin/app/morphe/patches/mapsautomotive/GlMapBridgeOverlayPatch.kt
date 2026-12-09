@@ -66,9 +66,9 @@ private val glMapBridgeOverlayManifestPatch = resourcePatch {
 @Suppress("unused")
 val glMapBridgeOverlayPatch = bytecodePatch(
     name = "GL Map Bridge (Patched Overlay)",
-    description = "Test overlay patch: injects the certificate-verified GL Launcher Binder v1 service and " +
-        "CarNavUiState real-destination sync hook into an already-patched app.morphe.android.apps.maps.automotive APK " +
-        "without re-applying core patches.",
+    description = "Test overlay patch: injects the certificate-verified GL Launcher Binder v1 service, " +
+        "CarNavUiState real-destination sync hook, and standalone Path A searchPlaces (qgc) support into " +
+        "an already-patched app.morphe.android.apps.maps.automotive APK without re-applying core patches.",
     default = false,
 ) {
     compatibleWith(patchedAutomotiveCompatibility)
@@ -77,6 +77,7 @@ val glMapBridgeOverlayPatch = bytecodePatch(
 
     execute {
         hookCarNavUiState()
+        verifySearchPlacesPathASchema()
     }
 }
 
@@ -159,4 +160,166 @@ private fun BytecodePatchContext.hookCarNavUiState() {
         "GL Map Bridge overlay: hooked ${jdb.type}.<init> (this=v$thisReg, " +
             "routeDesc=${nbmClass.type}.${routeIdField.name}, returns=${returnIndices.size})",
     )
+}
+
+/**
+ * Patch-time schema verification for standalone Path A searchPlaces (dedicated qgc from Dagger singleton fkt).
+ * Fails fast during patching if target Maps APK obfuscation differs from 26.10.120003.E.
+ */
+private fun BytecodePatchContext.verifySearchPlacesPathASchema() {
+    fun requireClass(type: String): ClassDef =
+        classDefByOrNull(type)
+            ?: throw PatchException("searchPlaces Path A: missing class $type")
+
+    fun requireField(cls: ClassDef, name: String, type: String? = null) {
+        val f = cls.fields.firstOrNull { it.name == name }
+            ?: throw PatchException("searchPlaces Path A: missing field ${cls.type}->$name")
+        if (type != null && f.type != type) {
+            throw PatchException("searchPlaces Path A: expected ${cls.type}->$name:$type, found ${f.type}")
+        }
+    }
+
+    fun requireMethod(cls: ClassDef, name: String, params: List<String>, returnType: String) {
+        val matched = cls.methods.any { m ->
+            m.name == name &&
+                m.returnType == returnType &&
+                m.parameterTypes.map { it.toString() } == params
+        }
+        if (!matched) {
+            throw PatchException(
+                "searchPlaces Path A: missing method ${cls.type}->$name(${params.joinToString("")})$returnType",
+            )
+        }
+    }
+
+    // 1. Application -> alnf -> fkt / fkx
+    requireMethod(requireClass("Lgtm;"), "l", emptyList(), "Lalnf;")
+    requireMethod(requireClass("Lalnf;"), "kZ", emptyList(), "Ljava/lang/Object;")
+
+    val fkt = requireClass("Lfkt;")
+    requireField(fkt, "a", "Lfkx;")
+    for (providerField in listOf(
+        "c", "d", "e", "k", "N", "T", "V", "af", "ax", "aB", "aS", "bo", "bt", "fC", "ik", "jR", "so", "Ai",
+    )) {
+        requireField(fkt, providerField)
+    }
+
+    val fkx = requireClass("Lfkx;")
+    requireField(fkx, "f")
+    requireField(fkx, "g")
+
+    // 2. Dedicated qgc + helpers (yhv, adpc, alof, aloc)
+    requireClass("Laoaq;")
+    requireClass("Laloe;")
+    requireMethod(requireClass("Lalof;"), "<init>", listOf("Laloe;"), "V")
+    requireMethod(requireClass("Laloc;"), "a", listOf("Laloe;"), "Lalmf;")
+    requireMethod(
+        requireClass("Lyhv;"),
+        "<init>",
+        List(11) { "Laoaq;" },
+        "V",
+    )
+    requireMethod(
+        requireClass("Ladpc;"),
+        "<init>",
+        listOf("Laoaq;", "Laoaq;", "Laoaq;", "Laoaq;", "Laoaq;", "[B", "[B"),
+        "V",
+    )
+    val qgc = requireClass("Lqgc;")
+    requireMethod(
+        qgc,
+        "<init>",
+        listOf(
+            "Landroid/app/Application;", "Lqjh;", "Lrlz;", "Lrvt;", "Lryd;",
+            "Lyhv;", "Ladpc;", "Laddo;", "Lalmf;",
+        ),
+        "V",
+    )
+    requireMethod(qgc, "e", listOf("Lqfu;"), "V")
+    requireMethod(qgc, "a", listOf("Lqfu;"), "V")
+
+    // 3. Location (nza / oca)
+    requireMethod(requireClass("Lnza;"), "c", emptyList(), "Loca;")
+    val oca = requireClass("Loca;")
+    requireField(oca, "c", "D")
+    requireField(oca, "d", "D")
+    requireMethod(oca, "lx", emptyList(), "Lakig;")
+
+    // 4. Request protos (afok, afoj, afom, afon, jbq, aiue, afft, algy, fof, no, abfr)
+    val afok = requireClass("Lafok;")
+    requireField(afok, "a", "Lafok;")
+    requireField(afok, "b", "I")
+    requireField(afok, "c", "D")
+    requireField(afok, "d", "D")
+    requireField(afok, "e", "D")
+
+    val afoj = requireClass("Lafoj;")
+    requireField(afoj, "a", "Lafoj;")
+    requireField(afoj, "b", "I")
+    requireField(afoj, "c", "Lafok;")
+    requireField(afoj, "d", "Lafom;")
+    requireField(afoj, "e", "Lafon;")
+    requireField(afoj, "f", "F")
+
+    requireField(requireClass("Lafom;"), "a", "Lafom;")
+    requireField(requireClass("Lafon;"), "a", "Lafon;")
+
+    val jbq = requireClass("Ljbq;")
+    requireMethod(jbq, "<init>", listOf("Ljava/lang/Object;", "Ljava/lang/Object;", "Ljava/lang/Object;"), "V")
+    requireMethod(jbq, "m", emptyList(), "Laiue;")
+
+    requireMethod(requireClass("Lafft;"), "t", emptyList(), "Lairk;")
+    val aiue = requireClass("Laiue;")
+    requireField(aiue, "b", "I")
+    requireField(aiue, "f", "Lairk;")
+
+    val algy = requireClass("Lalgy;")
+    requireField(algy, "a", "Lalgy;")
+    requireField(algy, "b", "I")
+    requireField(algy, "d", "Ljava/lang/String;")
+    requireField(algy, "e", "Lafoj;")
+    requireField(algy, "g", "I")
+    requireField(algy, "h", "Lakig;")
+    requireField(algy, "n", "Laiue;")
+
+    requireMethod(requireClass("Lfof;"), "<init>", emptyList(), "V")
+    requireField(requireClass("Labfr;"), "a", "Labfr;")
+    requireMethod(requireClass("Lno;"), "<init>", listOf("Laoaq;", "[B"), "V")
+
+    // 5. qfu / qft / qfw / qga / fnv / uhg
+    val qfu = requireClass("Lqfu;")
+    requireMethod(
+        qfu,
+        "<init>",
+        listOf("Z", "Lno;", "Lalgy;", "Lfof;", "Lobw;", "Labpy;"),
+        "V",
+    )
+    requireField(qfu, "e", "Lqfw;")
+    requireField(qfu, "f", "Lqft;")
+
+    val qft = requireClass("Lqft;")
+    requireMethod(qft, "a", listOf("Lqfu;"), "V")
+    requireMethod(qft, "b", listOf("Lqfu;"), "V")
+    requireMethod(qft, "c", listOf("Lqfu;", "Lamce;"), "V")
+
+    val qfw = requireClass("Lqfw;")
+    requireMethod(qfw, "m", emptyList(), "Z")
+    requireMethod(qfw, "d", emptyList(), "I")
+    requireMethod(qfw, "g", listOf("I"), "Lqga;")
+
+    val qga = requireClass("Lqga;")
+    requireMethod(qga, "a", emptyList(), "Z")
+    requireMethod(qga, "b", emptyList(), "Lfnv;")
+
+    val fnv = requireClass("Lfnv;")
+    requireMethod(fnv, "j", emptyList(), "Luhg;")
+    requireMethod(fnv, "Q", listOf("Z"), "Ljava/lang/String;")
+    requireMethod(fnv, "G", emptyList(), "Ljava/lang/String;")
+    requireMethod(fnv, "R", emptyList(), "Ljava/lang/String;")
+
+    val uhg = requireClass("Luhg;")
+    requireField(uhg, "a", "D")
+    requireField(uhg, "b", "D")
+
+    bridgeOverlayLogger.info("GL Map Bridge overlay: verified searchPlaces Path A schema (fkt/qgc/algy/qfu/qft/qfw/fnv)")
 }

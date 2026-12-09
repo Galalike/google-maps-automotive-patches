@@ -1,5 +1,6 @@
 package app.morphe.extension.mapsautomotive.bridge;
 
+import android.app.Application;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -25,13 +26,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * GL Launcher Binder v1 endpoint.
  * - routeSync: enabled, fed by CarNavUiState (jdb) constructor hook.
- * - searchAlongRoute / searchNearby / addWaypoint / avoidTolls: disabled (NOT_READY) until
- *   programmatic search execution hooks are verified on the target head unit.
+ * - searchNearby: enabled, executed via standalone Path A qgc engine from Dagger singleton fkt.
+ * - searchAlongRoute / addWaypoint / avoidTolls: disabled until Phase 2 hooks are added.
  */
 public final class GlMapBridgeService extends Service {
     private static final int VERSION = 1;
@@ -48,9 +52,19 @@ public final class GlMapBridgeService extends Service {
     private static final AtomicLong SEQUENCE_GEN = new AtomicLong(0L);
     private static volatile DestinationSnapshot currentDestination;
     private static Session activeSession;
+    private static ActiveSearch activeSearch;
+
+    private static volatile MapsSearchEngine.Backend searchBackend = new MapsSearchEngine.ReflectionBackend();
+    private static volatile long searchTimeoutMs = 12_000L;
 
     private static final ExecutorService DISPATCH_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "GlMapBridgeDispatch");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final ScheduledExecutorService SEARCH_EXECUTOR = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "GlMapBridgeSearch");
         t.setDaemon(true);
         return t;
     });
@@ -127,7 +141,21 @@ public final class GlMapBridgeService extends Service {
         }
     }
 
-    private static final class Session implements IBinder.DeathRecipient {
+    private static final class ActiveSearch {
+        final Session session;
+        final long requestId;
+        volatile boolean cancelled;
+        volatile boolean completed;
+        volatile MapsSearchEngine.SearchHandle handle;
+        volatile ScheduledFuture<?> timeoutFuture;
+
+        ActiveSearch(Session session, long requestId) {
+            this.session = session;
+            this.requestId = requestId;
+        }
+    }
+
+    static final class Session implements IBinder.DeathRecipient {
         final int uid;
         final String nonce;
         final IGlMapBridgeCallback callback;
@@ -137,16 +165,19 @@ public final class GlMapBridgeService extends Service {
             this.uid = uid;
             this.nonce = nonce;
             this.callback = callback;
-            this.binder = callback.asBinder();
+            this.binder = callback != null ? callback.asBinder() : null;
         }
 
         @Override
         public void binderDied() {
+            MapsSearchEngine.SearchHandle toCancel = null;
             synchronized (STATE_LOCK) {
                 if (activeSession == this) {
                     activeSession = null;
+                    toCancel = cancelActiveSearchLocked(null);
                 }
             }
+            cancelHandleSafely(toCancel);
         }
     }
 
@@ -297,11 +328,240 @@ public final class GlMapBridgeService extends Service {
     }
 
     static void resetStateForTest() {
+        MapsSearchEngine.SearchHandle toCancel;
         synchronized (STATE_LOCK) {
             currentDestination = null;
             activeSession = null;
+            toCancel = cancelActiveSearchLocked(null);
             SEQUENCE_GEN.set(0L);
         }
+        cancelHandleSafely(toCancel);
+        searchBackend = new MapsSearchEngine.ReflectionBackend();
+        searchTimeoutMs = 12_000L;
+    }
+
+    static void setSearchBackendForTest(MapsSearchEngine.Backend backend, long timeoutMs) {
+        searchBackend = backend != null ? backend : new MapsSearchEngine.ReflectionBackend();
+        searchTimeoutMs = timeoutMs > 0 ? timeoutMs : 12_000L;
+    }
+
+    static void startSearchForSession(
+            final Application app,
+            final Session session,
+            final long requestId,
+            final int version,
+            final String query,
+            final int limit
+    ) {
+        if (session == null || session.callback == null) return;
+        String validation = validateSearchRequest(version, requestId, query, limit);
+        if (validation != null) {
+            dispatchSearchResultAsync(session, requestId, validation, Collections.emptyList(), limit);
+            return;
+        }
+
+        final String trimmedQuery = query.trim();
+        final ActiveSearch task = new ActiveSearch(session, requestId);
+        final MapsSearchEngine.SearchHandle previousHandle;
+        final PlacePoint fallbackLocation;
+
+        synchronized (STATE_LOCK) {
+            previousHandle = cancelActiveSearchLocked(null);
+            activeSearch = task;
+            DestinationSnapshot snap = currentDestination;
+            if (snap != null
+                    && ("ACTIVE".equals(snap.status) || "REROUTING".equals(snap.status))
+                    && MapsSearchEngine.isUsableLocation(snap.destLat, snap.destLon)) {
+                fallbackLocation = new PlacePoint(snap.destName, snap.destLat, snap.destLon);
+            } else {
+                fallbackLocation = null;
+            }
+        }
+        cancelHandleSafely(previousHandle);
+
+        task.timeoutFuture = SEARCH_EXECUTOR.schedule(() -> {
+            MapsSearchEngine.SearchHandle timedOutHandle = null;
+            boolean emitTimeout = false;
+            synchronized (STATE_LOCK) {
+                if (activeSearch == task && !task.completed && !task.cancelled) {
+                    task.completed = true;
+                    activeSearch = null;
+                    timedOutHandle = task.handle;
+                    emitTimeout = true;
+                }
+            }
+            cancelHandleSafely(timedOutHandle);
+            if (emitTimeout) {
+                dispatchSearchResultAsync(session, requestId, "ERROR", Collections.emptyList(), limit);
+            }
+        }, searchTimeoutMs, TimeUnit.MILLISECONDS);
+
+        SEARCH_EXECUTOR.execute(() -> {
+            if (task.cancelled || task.completed) {
+                return;
+            }
+            try {
+                MapsSearchEngine.Callback cb = new MapsSearchEngine.Callback() {
+                    @Override
+                    public void onResults(String status, List<PlacePoint> results) {
+                        boolean shouldEmit = false;
+                        ScheduledFuture<?> timeout = null;
+                        synchronized (STATE_LOCK) {
+                            if (activeSearch == task && !task.completed && !task.cancelled) {
+                                task.completed = true;
+                                activeSearch = null;
+                                timeout = task.timeoutFuture;
+                                shouldEmit = true;
+                            }
+                        }
+                        if (timeout != null) {
+                            timeout.cancel(false);
+                        }
+                        if (shouldEmit) {
+                            dispatchSearchResultAsync(session, requestId, status, results, limit);
+                        }
+                    }
+
+                    @Override
+                    public void onCancelled() {
+                        ScheduledFuture<?> timeout = null;
+                        synchronized (STATE_LOCK) {
+                            if (activeSearch == task) {
+                                task.cancelled = true;
+                                activeSearch = null;
+                                timeout = task.timeoutFuture;
+                            }
+                        }
+                        if (timeout != null) {
+                            timeout.cancel(false);
+                        }
+                    }
+                };
+
+                MapsSearchEngine.SearchHandle handle = searchBackend.execute(
+                        app, trimmedQuery, limit, fallbackLocation, cb
+                );
+                task.handle = handle;
+                if (task.cancelled && handle != null) {
+                    cancelHandleSafely(handle);
+                }
+            } catch (Throwable ignored) {
+                boolean shouldEmit = false;
+                ScheduledFuture<?> timeout = null;
+                synchronized (STATE_LOCK) {
+                    if (activeSearch == task && !task.completed && !task.cancelled) {
+                        task.completed = true;
+                        activeSearch = null;
+                        timeout = task.timeoutFuture;
+                        shouldEmit = true;
+                    }
+                }
+                if (timeout != null) {
+                    timeout.cancel(false);
+                }
+                if (shouldEmit) {
+                    dispatchSearchResultAsync(session, requestId, "ERROR", Collections.emptyList(), limit);
+                }
+            }
+        });
+    }
+
+    static boolean cancelSearchForSession(Session session, long requestId) {
+        MapsSearchEngine.SearchHandle toCancel;
+        synchronized (STATE_LOCK) {
+            if (activeSearch == null
+                    || activeSearch.session != session
+                    || activeSearch.requestId != requestId) {
+                return false;
+            }
+            toCancel = cancelActiveSearchLocked(requestId);
+        }
+        cancelHandleSafely(toCancel);
+        return true;
+    }
+
+    private static MapsSearchEngine.SearchHandle cancelActiveSearchLocked(Long onlyIfRequestId) {
+        ActiveSearch cur = activeSearch;
+        if (cur == null) return null;
+        if (onlyIfRequestId != null && cur.requestId != onlyIfRequestId.longValue()) {
+            return null;
+        }
+        cur.cancelled = true;
+        activeSearch = null;
+        if (cur.timeoutFuture != null) {
+            cur.timeoutFuture.cancel(false);
+        }
+        return cur.handle;
+    }
+
+    private static void cancelHandleSafely(MapsSearchEngine.SearchHandle handle) {
+        if (handle == null) return;
+        try {
+            handle.cancel();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void dispatchSearchResultAsync(
+            final Session session,
+            final long requestId,
+            final String rawStatus,
+            final List<PlacePoint> rawResults,
+            final int limit
+    ) {
+        final String status;
+        final String[] names;
+        final double[] lats;
+        final double[] lons;
+
+        if ("OK".equals(rawStatus) && rawResults != null && !rawResults.isEmpty()) {
+            int max = Math.max(1, Math.min(limit, 5));
+            List<PlacePoint> valid = new ArrayList<>(Math.min(rawResults.size(), max));
+            for (PlacePoint p : rawResults) {
+                if (valid.size() >= max) break;
+                if (p != null && isValidWgs84(p.lat, p.lon)) {
+                    valid.add(p);
+                }
+            }
+            if (valid.isEmpty()) {
+                status = "NO_MATCH";
+                names = EMPTY_STRINGS;
+                lats = EMPTY_DOUBLES;
+                lons = EMPTY_DOUBLES;
+            } else {
+                status = "OK";
+                names = new String[valid.size()];
+                lats = new double[valid.size()];
+                lons = new double[valid.size()];
+                for (int i = 0; i < valid.size(); i++) {
+                    PlacePoint p = valid.get(i);
+                    names[i] = p.name;
+                    lats[i] = p.lat;
+                    lons[i] = p.lon;
+                }
+            }
+        } else {
+            status = rawStatus != null ? rawStatus : "ERROR";
+            names = EMPTY_STRINGS;
+            lats = EMPTY_DOUBLES;
+            lons = EMPTY_DOUBLES;
+        }
+
+        DISPATCH_EXECUTOR.execute(() -> {
+            try {
+                session.callback.onSearchResult(
+                        VERSION,
+                        session.nonce,
+                        requestId,
+                        status,
+                        names,
+                        lats,
+                        lons
+                );
+            } catch (Throwable ignored) {
+                // Dead binder or client error; DeathRecipient cleans up activeSession.
+            }
+        });
     }
 
     private static void dispatchDestinationAsync(final Session session, final DestinationSnapshot snap) {
@@ -433,12 +693,14 @@ public final class GlMapBridgeService extends Service {
             }
             Session next = new Session(uid, nonce, callback);
             final DestinationSnapshot snapshot;
+            final MapsSearchEngine.SearchHandle cancelledSearch;
             synchronized (STATE_LOCK) {
                 next.binder.linkToDeath(next, 0);
-                clearSessionLocked();
+                cancelledSearch = clearSessionLocked();
                 activeSession = next;
                 snapshot = currentDestination;
             }
+            cancelHandleSafely(cancelledSearch);
             if (snapshot != null) {
                 dispatchDestinationAsync(next, snapshot);
             }
@@ -446,37 +708,37 @@ public final class GlMapBridgeService extends Service {
         }
 
         @Override
-        public void requestSearch(int version, String nonce, long requestId, String query, int limit)
-                throws RemoteException {
+        public void requestSearch(int version, String nonce, long requestId, String query, int limit) {
             int uid = verifyCaller();
             Session current;
             synchronized (STATE_LOCK) {
                 current = requireSessionLocked(uid, nonce);
             }
-            // Programmatic search execution via Maps internal search RPC (owo/otr) is not yet verified.
-            current.callback.onSearchResult(VERSION, current.nonce, requestId,
-                    searchStatus(version, requestId, query, limit),
-                    EMPTY_STRINGS, EMPTY_DOUBLES, EMPTY_DOUBLES);
+            startSearchForSession(getApplication(), current, requestId, version, query, limit);
         }
 
         @Override
         public void cancelSearch(String nonce, long requestId) {
             int uid = verifyCaller();
+            Session current;
             synchronized (STATE_LOCK) {
-                requireSessionLocked(uid, nonce);
+                current = requireSessionLocked(uid, nonce);
             }
+            cancelSearchForSession(current, requestId);
         }
 
         @Override
         public void unregisterCallback(String nonce, IGlMapBridgeCallback callback) {
             int uid = verifyCaller();
+            MapsSearchEngine.SearchHandle cancelledSearch;
             synchronized (STATE_LOCK) {
                 Session current = requireSessionLocked(uid, nonce);
                 if (callback == null || current.binder != callback.asBinder()) {
                     throw new SecurityException("Bridge callback mismatch");
                 }
-                clearSessionLocked();
+                cancelledSearch = clearSessionLocked();
             }
+            cancelHandleSafely(cancelledSearch);
         }
     };
 
@@ -487,9 +749,11 @@ public final class GlMapBridgeService extends Service {
 
     @Override
     public void onDestroy() {
+        MapsSearchEngine.SearchHandle cancelledSearch;
         synchronized (STATE_LOCK) {
-            clearSessionLocked();
+            cancelledSearch = clearSessionLocked();
         }
+        cancelHandleSafely(cancelledSearch);
         super.onDestroy();
     }
 
@@ -500,14 +764,17 @@ public final class GlMapBridgeService extends Service {
         return activeSession;
     }
 
-    private static void clearSessionLocked() {
+    private static MapsSearchEngine.SearchHandle clearSessionLocked() {
         if (activeSession != null) {
             try {
-                activeSession.binder.unlinkToDeath(activeSession, 0);
+                if (activeSession.binder != null) {
+                    activeSession.binder.unlinkToDeath(activeSession, 0);
+                }
             } catch (Throwable ignored) {
             }
             activeSession = null;
         }
+        return cancelActiveSearchLocked(null);
     }
 
     @SuppressWarnings("deprecation")
@@ -547,10 +814,10 @@ public final class GlMapBridgeService extends Service {
         return bytes;
     }
 
-    private static Bundle handshakeReply(String status, DestinationSnapshot snapshot) {
+    static Bundle handshakeReply(String status, DestinationSnapshot snapshot) {
         Bundle capabilities = new Bundle();
         capabilities.putBoolean("searchAlongRoute", false);
-        capabilities.putBoolean("searchNearby", false);
+        capabilities.putBoolean("searchNearby", true);
         capabilities.putBoolean("addWaypoint", false);
         capabilities.putBoolean("avoidTolls", false);
         capabilities.putBoolean("routeSync", true);
@@ -576,11 +843,16 @@ public final class GlMapBridgeService extends Service {
         return result;
     }
 
-    static String searchStatus(int version, long requestId, String query, int limit) {
+    static String validateSearchRequest(int version, long requestId, String query, int limit) {
         if (version != VERSION || requestId <= 0 || limit < 1 || limit > 5 ||
                 query == null || query.length() > 160 || query.trim().isEmpty()) {
             return "INVALID_REQUEST";
         }
-        return "NOT_READY";
+        return null;
+    }
+
+    static String searchStatus(int version, long requestId, String query, int limit) {
+        String invalid = validateSearchRequest(version, requestId, query, limit);
+        return invalid != null ? invalid : "OK";
     }
 }

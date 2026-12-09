@@ -347,6 +347,34 @@
       "options": []
     },
     {
+      "name": "GL Map Bridge (Patched Overlay)",
+      "description": "Test overlay patch: injects the certificate-verified GL Launcher Binder v1 service, CarNavUiState real-destination sync hook, and standalone Path A searchPlaces (qgc) support into an already-patched app.morphe.android.apps.maps.automotive APK without re-applying core patches.",
+      "default": false,
+      "dependencies": [
+        "ResourcePatch"
+      ],
+      "compatiblePackages": [
+        {
+          "packageName": "app.morphe.android.apps.maps.automotive",
+          "name": "Google Maps Automotive (Patched)",
+          "description": null,
+          "apkFileType": "APK_REQUIRED",
+          "appIconColor": "#4285F4",
+          "signatures": null,
+          "targets": [
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": 29,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": []
+    },
+    {
       "name": "Google Maps Automotive for MicroG-RE",
       "description": "Runs Google Maps for Android Automotive on Android 10 with MicroG-RE 7.3.0, named \"Maps\" unless the App name option says otherwise. Adds display size, language, driver side and day/night color settings, a problem report, an update check and a safe mode. The cluster map uses the main map's colors and satellite layer.",
       "default": true,
