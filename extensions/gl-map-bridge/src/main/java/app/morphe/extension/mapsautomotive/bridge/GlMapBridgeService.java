@@ -35,7 +35,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * GL Launcher Binder v1 endpoint.
  * - routeSync: enabled, fed by CarNavUiState (jdb) constructor hook.
  * - searchNearby: enabled, executed via standalone Path A qgc engine from Dagger singleton fkt.
- * - searchAlongRoute / addWaypoint / avoidTolls: disabled until Phase 2 hooks are added.
+ * - avoidTolls: enabled, persisted via ndt.c(Map) and recalculated via qxo.c(mvp.c(EnumMap)) on Main Thread.
+ * - searchAlongRoute / addWaypoint: disabled until Phase 2 hooks are added.
  */
 public final class GlMapBridgeService extends Service {
     private static final int VERSION = 1;
@@ -55,6 +56,8 @@ public final class GlMapBridgeService extends Service {
     private static ActiveSearch activeSearch;
 
     private static volatile MapsSearchEngine.Backend searchBackend = new MapsSearchEngine.ReflectionBackend();
+    private static volatile MapsRouteOptionsController.Backend routeOptionsBackend =
+            new MapsRouteOptionsController.ReflectionBackend();
     private static volatile long searchTimeoutMs = 12_000L;
 
     private static final ExecutorService DISPATCH_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -337,12 +340,25 @@ public final class GlMapBridgeService extends Service {
         }
         cancelHandleSafely(toCancel);
         searchBackend = new MapsSearchEngine.ReflectionBackend();
+        routeOptionsBackend = new MapsRouteOptionsController.ReflectionBackend();
         searchTimeoutMs = 12_000L;
     }
 
     static void setSearchBackendForTest(MapsSearchEngine.Backend backend, long timeoutMs) {
         searchBackend = backend != null ? backend : new MapsSearchEngine.ReflectionBackend();
         searchTimeoutMs = timeoutMs > 0 ? timeoutMs : 12_000L;
+    }
+
+    static void setRouteOptionsBackendForTest(MapsRouteOptionsController.Backend backend) {
+        routeOptionsBackend = backend != null ? backend : new MapsRouteOptionsController.ReflectionBackend();
+    }
+
+    static boolean setAvoidTollsForSession(Application app, boolean avoidTolls) {
+        try {
+            return routeOptionsBackend.setAvoidTolls(app, avoidTolls);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static void startSearchForSession(
@@ -740,6 +756,15 @@ public final class GlMapBridgeService extends Service {
             }
             cancelHandleSafely(cancelledSearch);
         }
+
+        @Override
+        public boolean setAvoidTolls(String nonce, boolean avoidTolls) {
+            int uid = verifyCaller();
+            synchronized (STATE_LOCK) {
+                requireSessionLocked(uid, nonce);
+            }
+            return setAvoidTollsForSession(getApplication(), avoidTolls);
+        }
     };
 
     @Override
@@ -819,7 +844,7 @@ public final class GlMapBridgeService extends Service {
         capabilities.putBoolean("searchAlongRoute", false);
         capabilities.putBoolean("searchNearby", true);
         capabilities.putBoolean("addWaypoint", false);
-        capabilities.putBoolean("avoidTolls", false);
+        capabilities.putBoolean("avoidTolls", true);
         capabilities.putBoolean("routeSync", true);
 
         Bundle result = new Bundle();

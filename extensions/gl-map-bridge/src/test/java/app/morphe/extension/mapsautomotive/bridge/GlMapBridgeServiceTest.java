@@ -18,6 +18,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -268,6 +269,46 @@ public class GlMapBridgeServiceTest {
         SearchEvent ev = cb.lastEvent.get();
         assertNotNull(ev);
         assertEquals("ERROR", ev.status);
+    }
+
+    @Test
+    public void buildAvoidTollsMapEncodesOneForTrueAndZeroForFalse() {
+        EnumMap<?, Integer> onMap = MapsRouteOptionsController.buildAvoidTollsMap(
+                FakeNdl.class, FakeNdl.d, true);
+        assertEquals(1, onMap.size());
+        assertEquals(Integer.valueOf(1), onMap.get(FakeNdl.d));
+
+        EnumMap<?, Integer> offMap = MapsRouteOptionsController.buildAvoidTollsMap(
+                FakeNdl.class, FakeNdl.d, false);
+        assertEquals(1, offMap.size());
+        assertEquals(Integer.valueOf(0), offMap.get(FakeNdl.d));
+    }
+
+    @Test
+    public void setAvoidTollsDelegatesAndHandlesErrorsSafely() {
+        AtomicReference<Boolean> captured = new AtomicReference<>();
+        GlMapBridgeService.setRouteOptionsBackendForTest((app, avoidTolls) -> {
+            captured.set(avoidTolls);
+            return true;
+        });
+
+        assertTrue(GlMapBridgeService.setAvoidTollsForSession(null, true));
+        assertEquals(Boolean.TRUE, captured.get());
+        assertTrue(GlMapBridgeService.setAvoidTollsForSession(null, false));
+        assertEquals(Boolean.FALSE, captured.get());
+
+        GlMapBridgeService.setRouteOptionsBackendForTest((app, avoidTolls) -> {
+            throw new RuntimeException("boom");
+        });
+        assertFalse(GlMapBridgeService.setAvoidTollsForSession(null, true));
+
+        // Default reflection backend with null application returns false safely
+        GlMapBridgeService.setRouteOptionsBackendForTest(null);
+        assertFalse(GlMapBridgeService.setAvoidTollsForSession(null, false));
+    }
+
+    private enum FakeNdl {
+        a, b, c, d
     }
 
     private enum FakeGrpcStatus {

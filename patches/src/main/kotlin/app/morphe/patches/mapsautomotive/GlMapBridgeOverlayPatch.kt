@@ -67,8 +67,9 @@ private val glMapBridgeOverlayManifestPatch = resourcePatch {
 val glMapBridgeOverlayPatch = bytecodePatch(
     name = "GL Map Bridge (Patched Overlay)",
     description = "Test overlay patch: injects the certificate-verified GL Launcher Binder v1 service, " +
-        "CarNavUiState real-destination sync hook, and standalone Path A searchPlaces (qgc) support into " +
-        "an already-patched app.morphe.android.apps.maps.automotive APK without re-applying core patches.",
+        "CarNavUiState real-destination sync hook, standalone Path A searchPlaces (qgc), and avoidTolls " +
+        "route options toggle into an already-patched app.morphe.android.apps.maps.automotive APK " +
+        "without re-applying core patches.",
     default = false,
 ) {
     compatibleWith(patchedAutomotiveCompatibility)
@@ -78,6 +79,7 @@ val glMapBridgeOverlayPatch = bytecodePatch(
     execute {
         hookCarNavUiState()
         verifySearchPlacesPathASchema()
+        verifyAvoidTollsSchema()
     }
 }
 
@@ -322,4 +324,46 @@ private fun BytecodePatchContext.verifySearchPlacesPathASchema() {
     requireField(uhg, "b", "D")
 
     bridgeOverlayLogger.info("GL Map Bridge overlay: verified searchPlaces Path A schema (fkt/qgc/algy/qfu/qft/qfw/fnv)")
+}
+
+/**
+ * Patch-time schema verification for avoidTolls toggle via Dagger singletons fkt.wz (ndt) + fkt.W (qxo).
+ */
+private fun BytecodePatchContext.verifyAvoidTollsSchema() {
+    fun requireClass(type: String): ClassDef =
+        classDefByOrNull(type)
+            ?: throw PatchException("avoidTolls: missing class $type")
+
+    fun requireField(cls: ClassDef, name: String, type: String? = null) {
+        val f = cls.fields.firstOrNull { it.name == name }
+            ?: throw PatchException("avoidTolls: missing field ${cls.type}->$name")
+        if (type != null && f.type != type) {
+            throw PatchException("avoidTolls: expected ${cls.type}->$name:$type, found ${f.type}")
+        }
+    }
+
+    fun requireMethod(cls: ClassDef, name: String, params: List<String>, returnType: String) {
+        val matched = cls.methods.any { m ->
+            m.name == name &&
+                m.returnType == returnType &&
+                m.parameterTypes.map { it.toString() } == params
+        }
+        if (!matched) {
+            throw PatchException(
+                "avoidTolls: missing method ${cls.type}->$name(${params.joinToString("")})$returnType",
+            )
+        }
+    }
+
+    val fkt = requireClass("Lfkt;")
+    requireField(fkt, "wz")
+    requireField(fkt, "W")
+
+    requireField(requireClass("Lndl;"), "d", "Lndl;")
+    requireMethod(requireClass("Lndt;"), "c", listOf("Ljava/util/Map;"), "V")
+    requireMethod(requireClass("Lmvp;"), "c", listOf("Ljava/util/EnumMap;"), "Lmvp;")
+    requireClass("Lqxr;")
+    requireMethod(requireClass("Lqxo;"), "c", listOf("Lqxr;"), "V")
+
+    bridgeOverlayLogger.info("GL Map Bridge overlay: verified avoidTolls schema (fkt.wz/fkt.W/ndl/ndt/mvp/qxo)")
 }

@@ -8,4 +8,5 @@ interface IGlMapBridgeService {
     void requestSearch(int version, String sessionNonce, long requestId, String query, int limit);
     void cancelSearch(String sessionNonce, long requestId);
     void unregisterCallback(String sessionNonce, IGlMapBridgeCallback callback);
+    boolean setAvoidTolls(String sessionNonce, boolean avoidTolls);
 }
