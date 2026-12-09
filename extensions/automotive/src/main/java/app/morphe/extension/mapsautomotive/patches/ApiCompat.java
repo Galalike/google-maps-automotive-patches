@@ -30,6 +30,7 @@ import android.os.Process;
 import android.os.UserHandle;
 import android.os.ext.SdkExtensions;
 import android.util.CloseGuard;
+import android.util.SparseIntArray;
 import android.view.Display;
 import android.view.DisplayCutout;
 import android.view.View;
@@ -123,28 +124,67 @@ public final class ApiCompat {
 
     // android.car exists on Android Automotive OS only; DiLink 3 is Android 10 without it.
 
+    // ECARX's car layer (Geely and Lynk & Co head units): its CarPropertyManager asks this interface before property
+    // reads. On an Android 9 Geely (ECARX IHU629G, an owner's report on 0.2.1) the object was null in Maps, so Maps'
+    // first property read (CarInfoManager.getFuelTypes) crashed at every start, in safe mode too. Android9 has the same
+    // name and rule.
+    static final String ECARX_CAR_LAYER = "com.ecarx.xui.adaptapi.car.IProperWrapper";
+    private static final String NO_CAR_API = "android.car is not available or lacks Car.createCar(Context)";
+    private static final String ECARX_NO_CAR = "ECARX car layer on Android 9, Maps runs without car services";
+    private static volatile String noCarReason = NO_CAR_API;
+
     /**
      * Whether Car.createCar can run. The patch sends Maps' Car.createCar calls through ApiCompat.createCar
      * methods that it generates with the same parameters. They call this first and, without android.car,
      * return null, which Car.createCar also returns when no car service is reachable, instead of throwing
      * NoClassDefFoundError. Each calling Maps method is logged once. An android.car without
      * Car.createCar(Context), the method Maps' car setup needs (Android 9 head units such as issue #11's),
-     * counts as none: Maps crashed there with NoSuchMethodError.
+     * counts as none: Maps crashed there with NoSuchMethodError. So does android.car on Android 9 with ECARX's car
+     * layer (only the patch "Android 9 (API 28)" runs there): Maps then runs as on the issue #11 unit (also ECARX,
+     * without Car.createCar(Context)), where it works. Android 10 and newer as before.
      */
     public static boolean canCreateCar() {
-        Boolean available = carApi;
-        if (available == null) {
-            try {
-                Class<?> car = Class.forName("android.car.Car", false, ApiCompat.class.getClassLoader());
-                car.getMethod("createCar", Context.class);
-                available = true;
-            } catch (ClassNotFoundException | NoSuchMethodException | SecurityException | LinkageError error) {
-                available = false;
-            }
-            carApi = available;
-        }
+        boolean available = carApiAvailable();
         if (!available) logCarCaller();
         return available;
+    }
+
+    /** canCreateCar's answer without logging a caller (the report reads it too). */
+    static boolean carApiAvailable() {
+        Boolean available = carApi;
+        if (available == null) {
+            ClassLoader loader = ApiCompat.class.getClassLoader();
+            boolean createCar = hasCreateCar(loader);
+            boolean ecarx = createCar && Build.VERSION.SDK_INT < 29 && loads(loader, ECARX_CAR_LAYER);
+            available = carUsable(Build.VERSION.SDK_INT, createCar, ecarx);
+            noCarReason = ecarx ? ECARX_NO_CAR : NO_CAR_API;
+            carApi = available;
+        }
+        return available;
+    }
+
+    /** The rule: Car.createCar(Context) is there and, below Android 10, ECARX's car layer is not. */
+    static boolean carUsable(int sdk, boolean createCar, boolean ecarxCarLayer) {
+        return createCar && (sdk >= 29 || !ecarxCarLayer);
+    }
+
+    private static boolean hasCreateCar(ClassLoader loader) {
+        try {
+            Class.forName("android.car.Car", false, loader).getMethod("createCar", Context.class);
+            return true;
+        } catch (ClassNotFoundException | NoSuchMethodException | SecurityException | LinkageError error) {
+            return false;
+        }
+    }
+
+    /** Whether the class loads, without initializing it. */
+    static boolean loads(ClassLoader loader, String className) {
+        try {
+            Class.forName(className, false, loader);
+            return true;
+        } catch (ClassNotFoundException | LinkageError | RuntimeException error) {
+            return false;
+        }
     }
 
     private static void logCarCaller() {
@@ -154,8 +194,7 @@ public final class ApiCompat {
         synchronized (loggedCarCallers) {
             if (loggedCarCallers.size() >= 50 || !loggedCarCallers.add(caller)) return;
         }
-        ReportLog.w(TAG, "android.car is not available or lacks Car.createCar(Context): Car.createCar returns null for "
-                + caller);
+        ReportLog.w(TAG, noCarReason + ": Car.createCar returns null for " + caller);
     }
 
     // Android Automotive runs apps in a user of their own; DiLink runs them as user 0.
@@ -356,14 +395,26 @@ public final class ApiCompat {
         Rect app = new Rect();
         display.getRectSize(app);
         int width = app.width() > 0 && app.width() < real.x ? app.width() : real.x;
-        // The size Maps last measured, for WindowRefreshPatch's check.
+        // The size Maps last measured, for WindowRefreshPatch's check: per display, since another Maps screen (the
+        // floating window's card) measures its own display in the same process.
         lastWindowBoundsWidth = width;
         lastWindowBoundsHeight = real.y;
+        synchronized (lastWidths) {
+            lastWidths.put(display.getDisplayId(), width);
+        }
         return new Rect(0, 0, width, real.y);
     }
 
-    /** The last bounds below API 30, for WindowRefreshPatch; 0 before the first call. */
+    /** The last bounds below API 30 on any display, for the report; 0 before the first call. */
     static volatile int lastWindowBoundsWidth, lastWindowBoundsHeight;
+    private static final SparseIntArray lastWidths = new SparseIntArray();
+
+    /** The width Maps last measured for a window on [displayId] below API 30; 0 before the first. */
+    static int lastWindowBoundsWidth(int displayId) {
+        synchronized (lastWidths) {
+            return lastWidths.get(displayId, 0);
+        }
+    }
 
     /**
      * Window insets animation callbacks exist from API 30. R8 removed WindowInsetsAnimationCompat's

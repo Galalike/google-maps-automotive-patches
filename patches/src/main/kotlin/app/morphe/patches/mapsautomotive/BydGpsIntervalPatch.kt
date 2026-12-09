@@ -90,7 +90,7 @@ internal fun jumpTargets(method: Method, code: List<Instruction>): Set<Int> {
     return targets
 }
 
-internal fun BytecodePatchContext.hookFastGpsRequest() {
+private fun BytecodePatchContext.hookFastGpsRequest() {
     // The wrapper: an instance (String, long, LocationListener, Looper)V method that requests location updates once.
     val wrappers = mutableListOf<Method>()
     classDefForEach { classDef ->

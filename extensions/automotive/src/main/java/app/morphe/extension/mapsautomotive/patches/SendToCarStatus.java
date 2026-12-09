@@ -1,7 +1,6 @@
 package app.morphe.extension.mapsautomotive.patches;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
@@ -61,7 +60,7 @@ final class SendToCarStatus {
      * second dialog. A dialog Android removed with its activity no longer counts; an opening that never
      * finished counts for 10 s.
      */
-    private static WeakReference<AlertDialog> openDialog;
+    private static WeakReference<M3.Dialog> openDialog;
     private static WeakReference<Activity> openHost;
     private static long openingSince;
     private static final long OPENING_MS = 10_000;
@@ -81,6 +80,14 @@ final class SendToCarStatus {
         boolean microgInstalled;
         /** Null: unreadable. */
         Boolean microgExempt;
+        /**
+         * The report server's MicroG-RE notice when it lists the installed MicroG-RE (MicroGNotice), else null; and
+         * MicroG-RE's version as the notice reads it.
+         */
+        UpdateCheck.State microgNotice;
+        String microgNoticeVersion;
+        /** A BYD: after a restart Maps' MicroG-RE dialog offers Do it now (GmsCoreSupportPatch). */
+        boolean byd;
         /** -1: unreadable. */
         long tokens = -1, tokenAgeS = -1;
         /** Null: unreadable. */
@@ -114,6 +121,7 @@ final class SendToCarStatus {
         snapshot.switchedOn = SafeMode.on(context, SafeMode.SEND_TO_CAR);
         snapshot.switchPlaceThai = ReportPatch.reportPlace(context, true);
         snapshot.switchPlaceEnglish = ReportPatch.reportPlace(context, false);
+        snapshot.byd = BydBatteryPatch.isByd();
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(MICROG, 0);
             snapshot.microgInstalled = true;
@@ -124,6 +132,12 @@ final class SendToCarStatus {
         if (snapshot.microgInstalled) {
             Object exempt = ReportDiagnostics.batteryOptimizationExempt(context, MICROG);
             snapshot.microgExempt = exempt instanceof Boolean ? (Boolean) exempt : null;
+            String version = MicroGNotice.installedVersion(context);
+            UpdateCheck.State update = version == null ? null : UpdateCheck.read(context);
+            if (update != null && MicroGNotice.applies(update, version)) {
+                snapshot.microgNotice = update;
+                snapshot.microgNoticeVersion = version;
+            }
         }
         long[] tokens = ReportDiagnostics.pushTokens(context);
         if (tokens != null) {
@@ -244,6 +258,7 @@ final class SendToCarStatus {
         int problems = 0;
         if (!snapshot.microgInstalled) problems++;
         else if (Boolean.FALSE.equals(snapshot.microgExempt)) problems++;
+        if (snapshot.microgInstalled && snapshot.microgNotice != null) problems++;
         if (snapshot.tokens == 0) problems++;
         if (snapshot.networkType != null && (isAbsent(snapshot.networkType) || !snapshot.networkValidated)) problems++;
         return problems;
@@ -294,11 +309,15 @@ final class SendToCarStatus {
         if (!s.microgInstalled) {
             fixes.add(thai ? "ยังไม่ได้ติดตั้ง MicroG-RE" : "MicroG-RE is not installed");
         } else {
-            passed.add(("MicroG-RE " + (s.microgVersion == null ? "" : s.microgVersion)).trim());
+            if (s.microgNotice != null) fixes.add(MicroGNotice.fixLine(s.microgNotice, s.microgNoticeVersion, thai));
+            else passed.add(("MicroG-RE " + (s.microgVersion == null ? "" : s.microgVersion)).trim());
             if (s.microgExempt == null) {
                 unknown.add(thai ? "อ่าน whitelist แบตของ MicroG-RE ไม่ได้" : "MicroG-RE's battery whitelist unreadable");
             } else if (s.microgExempt) {
                 passed.add(thai ? "whitelist แบต" : "battery whitelist");
+            } else if (s.byd) {
+                fixes.add(thai ? "MicroG-RE ยังไม่อยู่ใน whitelist แบต กดเริ่มใหม่ แล้วกด ทำให้เลย เมื่อ Maps ถามเรื่อง MicroG-RE"
+                        : "MicroG-RE is not on the battery whitelist. Tap Restart, then tap Do it now when Maps asks about MicroG-RE.");
             } else {
                 fixes.add((thai ? "MicroG-RE ยังไม่อยู่ใน whitelist แบต สั่งครั้งเดียวผ่าน ADB:"
                         : "MicroG-RE is not on the battery whitelist. Run once over ADB:") + "\n  " + WHITELIST_COMMAND);
@@ -502,7 +521,7 @@ final class SendToCarStatus {
             return;
         }
         // A dialog removed with its activity keeps isShowing(), so its activity must still be alive too.
-        AlertDialog open = openDialog == null ? null : openDialog.get();
+        M3.Dialog open = openDialog == null ? null : openDialog.get();
         Activity owner = openHost == null ? null : openHost.get();
         if (open != null && open.isShowing() && owner != null && !owner.isFinishing() && !owner.isDestroyed()) return;
         long now = SystemClock.elapsedRealtime();
@@ -541,7 +560,7 @@ final class SendToCarStatus {
                 if (message.length() > 0) message.append("\n\n");
                 message.append(line);
             }
-            AlertDialog dialog = new AlertDialog.Builder(host)
+            M3.Dialog dialog = new M3.Builder(host)
                     .setTitle(CarName.getSettingsTitle(host))
                     .setMessage(message)
                     .setPositiveButton(thai ? "ปิด" : "Close", null)
@@ -560,7 +579,7 @@ final class SendToCarStatus {
         try {
             if (host.isFinishing() || host.isDestroyed()) return;
             boolean thai = UiDensityPatch.isThai(host);
-            new AlertDialog.Builder(host)
+            new M3.Builder(host)
                     .setTitle(CarName.getSettingsTitle(host))
                     .setMessage(thai ? "เริ่มแอปใหม่ตอนนี้ไหม แอปจะส่งชื่อรถและลงทะเบียน push ใหม่ในราว 20 วินาที การนำทางที่กำลังทำงานจะหยุด"
                             : "Restart the app now? It sends the car name and registers for push again within about 20 s."

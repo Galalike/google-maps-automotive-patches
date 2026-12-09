@@ -19,22 +19,28 @@ import android.app.SearchManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
-import android.util.Pair;
-import android.widget.LinearLayout;
 
 import androidx.annotation.Nullable;
 
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.security.MessageDigest;
 import java.util.Locale;
 
 import app.morphe.extension.mapsautomotive.patches.BydBatteryPatch;
+import app.morphe.extension.mapsautomotive.patches.CarAdb;
+import app.morphe.extension.mapsautomotive.patches.M3;
+import app.morphe.extension.mapsautomotive.patches.MicroGNotice;
+import app.morphe.extension.mapsautomotive.patches.MicroGReminders;
 import app.morphe.extension.mapsautomotive.patches.UiDensityPatch;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceType;
@@ -43,7 +49,6 @@ import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.requests.Requester;
 import app.morphe.extension.shared.requests.Route;
 import app.morphe.extension.shared.settings.SharedSettings;
-import app.morphe.extension.shared.ui.CustomDialog;
 
 @SuppressWarnings("unused")
 public class GmsCoreSupportPatch {
@@ -110,38 +115,82 @@ public class GmsCoreSupportPatch {
         return UiDensityPatch.isThai(context) ? thai : english;
     }
 
-    /** MicroG-RE's package on the battery whitelist, the command of the README's install step 1. */
+    /** MicroG-RE's package on the battery whitelist: the command Do it now runs, shown when the car's ADB is closed. */
     private static final String WHITELIST_COMMAND = "adb shell dumpsys deviceidle whitelist +" + GMS_CORE_PACKAGE_NAME;
 
+    // [offerDontShow]: "Don't show again" too, on the battery whitelist reminder where the command cannot be run
+    // from Maps (a BYD without the car's ADB, other cars); never on "not running", which means no account or location.
     private static void showBatteryOptimizationDialog(Activity context,
                                                       String dialogMessage,
                                                       String positiveButtonText,
-                                                      DialogInterface.OnClickListener onPositiveClickListener) {
+                                                      DialogInterface.OnClickListener onPositiveClickListener,
+                                                      boolean offerDontShow) {
+        showDialog(context, text(context, "ต้องตั้งค่า MicroG-RE", "MicroG-RE needs a setting"), dialogMessage,
+                positiveButtonText, onPositiveClickListener, null, offerDontShow);
+    }
+
+    private static String dontShowAgainText(Context context) {
+        return text(context, "ไม่ต้องเตือนอีก", "Don't show again");
+    }
+
+    // Turns the battery whitelist reminder off; Settings > MicroG-RE reminder turns it on again.
+    private static void dontShowAgain(Context context) {
+        MicroGReminders.setWhitelistReminder(context, false, "the dialog");
+    }
+
+    // The BYD battery dialog. With the car's own ADB answering: "Do it now" runs the command there (CarAdb), "Later"
+    // closes; the command shows only if Do it now fails. Without it: the command, OK and "Don't show again" (for
+    // cars whose ADB cannot be reached).
+    private static void showBydBatteryDialog(Activity context, String reason, boolean carAdb) {
+        if (context.isFinishing() || context.isDestroyed()) return;
+        if (!carAdb) {
+            String message = reason + text(context,
+                    " บน BYD DiLink ตั้งจากหน้าจอไม่ได้ ให้สั่งครั้งเดียวผ่าน ADB:",
+                    " BYD DiLink has no screen for this. Run once over ADB:") + "\n" + WHITELIST_COMMAND;
+            showBatteryOptimizationDialog(context, message, text(context, "ตกลง", "OK"), (dialog, id) -> { }, true);
+            return;
+        }
+        String withButton = reason + "\n\n" + text(context,
+                "กด ทำให้เลย เมื่อ Android ถามเรื่องการแก้ไขข้อบกพร่องผ่าน USB ให้ติ๊ก อนุญาตเสมอ แล้วกด อนุญาต",
+                "Tap Do it now. When Android asks \"Allow USB debugging?\", tick \"Always allow\" and tap Allow.");
+        Utils.runOnMainThreadDelayed(() -> {
+            // Maps Car's Material 3 dialog: Later beside Do it now.
+            Dialog dialog = new M3.Builder(context)
+                    .setTitle(text(context, "ต้องตั้งค่า MicroG-RE", "MicroG-RE needs a setting"))
+                    .setMessage(withButton)
+                    .setPositiveButton(text(context, "ทำให้เลย", "Do it now"),
+                            (shown, which) -> CarAdb.whitelist(context, GMS_CORE_PACKAGE_NAME, WHITELIST_COMMAND))
+                    .setNegativeButton(text(context, "ไว้ทีหลัง", "Later"), null)
+                    .setCancelable(true)
+                    .create();
+            Utils.showDialog(context, dialog, true, null);
+        }, 100);
+    }
+
+    // [onShown]: run when the dialog is on screen (possibly again after the app comes back), or null.
+    // [offerDontShow]: a "Don't show again" button too (the battery whitelist reminder).
+    private static void showDialog(Activity context,
+                                   String title,
+                                   String dialogMessage,
+                                   String positiveButtonText,
+                                   DialogInterface.OnClickListener onPositiveClickListener,
+                                   @Nullable Runnable onShown,
+                                   boolean offerDontShow) {
         // Use a delay to allow the activity to finish initializing.
         // Otherwise, if device is in dark mode the dialog is shown with wrong color scheme.
         Utils.runOnMainThreadDelayed(() -> {
-            // Create the custom dialog.
-            Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                    context,
-                    text(context, "ต้องตั้งค่า MicroG-RE", "MicroG-RE needs a setting"), // Title.
-                    dialogMessage, // Message.
-                    null, // No EditText.
-                    positiveButtonText, // OK button text.
-                    () -> onPositiveClickListener.onClick(null, 0), // Convert DialogInterface.OnClickListener to Runnable.
-                    null, // No Cancel button action.
-                    null, // No Neutral button text.
-                    null, // No Neutral button action.
-                    true // Dismiss dialog when onNeutralClick.
-            );
-
-            Dialog dialog = dialogPair.first;
-
-            // Do not set cancelable too false to allow using back button to skip the action,
-            // just in case the battery change can never be satisfied.
-            dialog.setCancelable(true);
+            // Maps Car's Material 3 dialog. The listener gets no dialog and 0, as with the library's dialog.
+            // Cancelable, so Back skips the action, in case the battery change can never be satisfied.
+            M3.Builder builder = new M3.Builder(context)
+                    .setTitle(title)
+                    .setMessage(dialogMessage)
+                    .setPositiveButton(positiveButtonText, (shown, which) -> onPositiveClickListener.onClick(null, 0))
+                    .setCancelable(true);
+            if (offerDontShow) builder.setNegativeButton(dontShowAgainText(context), (shown, which) -> dontShowAgain(context));
+            Dialog dialog = builder.create();
 
             // Show the dialog
-            Utils.showDialog(context, dialog);
+            Utils.showDialog(context, dialog, true, onShown == null ? null : shown -> onShown.run());
         }, 100);
     }
 
@@ -184,6 +233,12 @@ public class GmsCoreSupportPatch {
                 return;
             }
 
+            // Another GmsCore build under MicroG-RE's package name: warned once per build.
+            if (warnOtherProvider(context)) return;
+
+            // A MicroG-RE version that the report server lists as breaking Maps: once per version and notice.
+            if (MicroGNotice.atStart(context)) return;
+
             // Check if GmsCore is whitelisted from battery optimizations.
             if (isAndroidAutomotive(context)) {
                 // Ignore Android Automotive devices (Google built-in),
@@ -192,27 +247,29 @@ public class GmsCoreSupportPatch {
             } else if (batteryOptimizationsEnabled(context)) {
                 Logger.printInfo(() -> "GmsCore is not whitelisted from battery optimizations");
 
-                if (SharedSettings.GMS_CORE_BATTERY_OPTIMIZATION_DIALOG.get()) {
-                    boolean byd = BydBatteryPatch.isByd();
-                    String message = (byd
-                            ? text(context,
-                            "MicroG-RE ยังไม่อยู่ใน whitelist แบต ตำแหน่งอาจหยุดอัปเดตและ Send to car อาจไม่ทำงาน"
-                                    + " บน BYD DiLink ตั้งจากหน้าจอไม่ได้ ให้สั่งครั้งเดียวผ่าน ADB (ขั้นตอนติดตั้งข้อ 1):",
+                boolean reminder = MicroGReminders.whitelistReminder(context);
+                if (!reminder) Logger.printInfo(() -> "MicroG-RE whitelist reminder off (Don't show again)");
+                if (SharedSettings.GMS_CORE_BATTERY_OPTIMIZATION_DIALOG.get() && reminder) {
+                    String reason = text(context,
+                            "MicroG-RE ยังไม่อยู่ใน whitelist แบต ตำแหน่งอาจหยุดอัปเดตและ Send to car อาจไม่ทำงาน",
                             "MicroG-RE is not on the battery whitelist, so location can stop updating and Send to car may"
-                                    + " not work. BYD DiLink has no screen for this. Run once over ADB (Install step 1):")
-                            : text(context,
-                            "MicroG-RE ยังไม่อยู่ใน whitelist แบต ตำแหน่งอาจหยุดอัปเดตและ Send to car อาจไม่ทำงาน"
-                                    + " กด เปิดหน้าตั้งค่า แล้วอนุญาต หรือสั่งครั้งเดียวผ่าน ADB (ขั้นตอนติดตั้งข้อ 1):",
-                            "MicroG-RE is not on the battery whitelist, so location can stop updating and Send to car may"
-                                    + " not work. Tap Open settings and allow it, or run once over ADB (Install step 1):"))
-                            + "\n" + WHITELIST_COMMAND;
+                                    + " not work.");
                     // On a BYD the system's dialog opens but does not whitelist MicroG-RE (DiLink 3): only the ADB
-                    // command does, so the button only closes. Other cars get the system's dialog and the command.
-                    if (byd) {
-                        showBatteryOptimizationDialog(context, message, text(context, "ตกลง", "OK"), (dialog, id) -> { });
+                    // command does. When the car's own ADB answers (owners turn on its wireless ADB to install), the
+                    // dialog offers to run it there; otherwise it shows the command and the button only closes. Other
+                    // cars get the system's dialog and the command.
+                    if (BydBatteryPatch.isByd()) {
+                        Utils.runOnBackgroundThread(() -> {
+                            boolean carAdb = CarAdb.portOpen();
+                            Logger.printInfo(() -> "Car's ADB on port 5555: " + (carAdb ? "answers" : "closed"));
+                            Utils.runOnMainThread(() -> showBydBatteryDialog(context, reason, carAdb));
+                        });
                     } else {
+                        String message = reason + text(context,
+                                " กด เปิดหน้าตั้งค่า แล้วอนุญาต หรือสั่งครั้งเดียวผ่าน ADB:",
+                                " Tap Open settings and allow it, or run once over ADB:") + "\n" + WHITELIST_COMMAND;
                         showBatteryOptimizationDialog(context, message, text(context, "เปิดหน้าตั้งค่า", "Open settings"),
-                                (dialog, id) -> openGmsCoreDisableBatteryOptimizationsIntent(context));
+                                (dialog, id) -> openGmsCoreDisableBatteryOptimizationsIntent(context), true);
                     }
                     return;
                 }
@@ -233,11 +290,11 @@ public class GmsCoreSupportPatch {
                                         + " location. Open MicroG-RE once, and turn MicroG-RE off in BYD Disable Autostart.");
                         // A head unit seldom has a browser for the guide's page: on a BYD the button only closes.
                         if (BydBatteryPatch.isByd()) {
-                            showBatteryOptimizationDialog(context, message, text(context, "ตกลง", "OK"), (dialog, id) -> { });
+                            showBatteryOptimizationDialog(context, message, text(context, "ตกลง", "OK"), (dialog, id) -> { }, false);
                         } else {
                             checkIfDontKillMyAppSupportsManufacturer();
                             showBatteryOptimizationDialog(context, message, text(context, "เปิดคู่มือ", "Open the guide"),
-                                    (dialog, id) -> openDontKillMyApp(context));
+                                    (dialog, id) -> openDontKillMyApp(context), false);
                         }
                     }
                 }
@@ -249,11 +306,80 @@ public class GmsCoreSupportPatch {
         }
     }
 
+    /** SHA-256 of MicroG-RE's signing certificate (its releases 7.2.1 to 7.3.1, also 7.4.x and 7.5.0). */
+    public static final String MICROG_RE_SIGNER = "0b6c9515afb195fac59601696ba0a7907a0b217ccf720b43148427ccf64343e7";
+    private static final String CHECKS = "morphe_gms_check", PROVIDER_WARNED = "provider_warned";
+
+    /**
+     * The build to warn about, or null: [signer] (SHA-256, hex) is not MicroG-RE's and [warned] is not this build.
+     * Plain Java, so it can be checked off the device.
+     */
+    @Nullable
+    static String otherProvider(@Nullable String signer, @Nullable String versionName, long versionCode, @Nullable String warned) {
+        if (signer == null || MICROG_RE_SIGNER.equals(signer)) return null;
+        String build = versionName + " " + versionCode + " " + signer.substring(0, Math.min(16, signer.length()));
+        return build.equals(warned) ? null : build;
+    }
+
+    @Nullable
+    public static String sha256(@Nullable Signature[] signatures) {
+        if (signatures == null || signatures.length == 0 || signatures[0] == null) return null;
+        try {
+            StringBuilder hex = new StringBuilder();
+            for (byte b : MessageDigest.getInstance("SHA-256").digest(signatures[0].toByteArray())) {
+                hex.append(String.format(Locale.ROOT, "%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Maps Car is built and checked with MicroG-RE. Another GmsCore under the same package name (an older ReVanced
+     * GmsCore, for one) has made Maps crash at start, so the user hears once per installed build which one to use.
+     * True when the warning is shown.
+     */
+    @SuppressWarnings("deprecation")
+    private static boolean warnOtherProvider(Activity context) {
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(GMS_CORE_PACKAGE_NAME, PackageManager.GET_SIGNATURES);
+            SharedPreferences checks = context.getSharedPreferences(CHECKS, Context.MODE_PRIVATE);
+            String build = otherProvider(sha256(info.signatures), info.versionName, info.getLongVersionCode(),
+                    checks.getString(PROVIDER_WARNED, null));
+            if (build == null) return false;
+            Logger.printInfo(() -> "GmsCore is not MicroG-RE: " + build);
+            String version = info.versionName != null ? info.versionName : "?";
+            String message = text(context,
+                    "แอปนี้ใช้กับ MicroG-RE 7.3.0 แต่ MicroG ที่ติดตั้งอยู่เป็นตัวอื่น (" + version + ") แอปอาจปิดเองหรือ"
+                            + " ใช้บัญชี Google ไม่ได้ ให้ถอน MicroG ตัวนี้ออก แล้วติดตั้ง MicroG-RE 7.3.0 (ขั้นตอนติดตั้งข้อ 1)",
+                    "This app is made for MicroG-RE 7.3.0, but another MicroG is installed (" + version + "). The app may"
+                            + " close by itself or lose the Google account. Uninstall this MicroG, then install MicroG-RE 7.3.0"
+                            + " (Install step 1).");
+            // Marked as warned once the dialog is on screen: a start that ends before it shows warns again next time.
+            showDialog(context, text(context, "MicroG ไม่ใช่ MicroG-RE", "This MicroG is not MicroG-RE"), message,
+                    text(context, "ตกลง", "OK"), (dialog, id) -> { },
+                    () -> checks.edit().putString(PROVIDER_WARNED, build).apply(), false);
+            return true;
+        } catch (Exception ex) {
+            Logger.printException(() -> "provider check failure", ex);
+            return false;
+        }
+    }
+
     @SuppressLint("BatteryLife") // Permission is part of GmsCore
     private static void openGmsCoreDisableBatteryOptimizationsIntent(Activity activity) {
         Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
         intent.setData(Uri.fromParts("package", GMS_CORE_PACKAGE_NAME, null));
-        activity.startActivityForResult(intent, 0);
+        try {
+            activity.startActivityForResult(intent, 0);
+        } catch (RuntimeException ex) {
+            // A head unit's settings may lack this screen (ActivityNotFoundException); the dialog also shows the ADB
+            // command. Reached on cars other than BYD, e.g. Android 9 units where Maps runs without car services.
+            Logger.printInfo(() -> "battery optimization settings did not open", ex);
+            Utils.showToastLong(text(activity, "ระบบนี้เปิดหน้าตั้งค่านี้ไม่ได้ ใช้คำสั่ง ADB แทน",
+                    "This system can't open that setting. Use the ADB command instead."));
+        }
     }
 
     private static void checkIfDontKillMyAppSupportsManufacturer() {

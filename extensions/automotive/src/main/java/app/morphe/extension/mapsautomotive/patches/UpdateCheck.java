@@ -1,7 +1,6 @@
 package app.morphe.extension.mapsautomotive.patches;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -20,7 +19,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -69,9 +67,12 @@ import app.morphe.extension.shared.Utils;
  * offers (GET /v1/apk: version, direct link, size; the owner sets it in the server's viewer). When that APK is newer
  * than this build, the dialog has "Download and install": ApkInstaller downloads it, checks that it is this app signed
  * with the key in Gradle property apkUpdateSigner, and Android installs it over this app after the user confirms.
- * A "-dev" APK is offered to test builds only. The server is not asked on Android 9 (the APK is the Android 10 build),
- * by a build without a server or signer, or by an app signed with another key (Android would refuse the APK); the
- * dialog then says to patch with Morphe Desktop, as the project page shows (its QR code). The state is a small JSON
+ * A "-dev" APK is offered to test builds only. The server is not asked for the APK on Android 9 (the APK is the
+ * Android 10 build), by a build without a server or signer, or by an app signed with another key (Android would refuse
+ * the APK); the dialog then says to patch with Morphe Desktop, as the project page shows (its QR code). From
+ * 0.2.2 each check (also "Check now") asks the report server which MicroG-RE versions break Maps
+ * (GET /v1/microg, MicroGNotice) on every build with a server, and while "Check once a day" is on also between update
+ * checks every 6 h or as soon as MicroG-RE's version changed. The state is a small JSON
  * file that the main process and the report screen's process both read and write, replaced atomically under a file
  * lock.
  */
@@ -118,12 +119,15 @@ public final class UpdateCheck {
      * Main thread: the dialog on screen, and when a tap started opening one, so a second tap opens no second
      * dialog (as in SendToCarStatus).
      */
-    private static WeakReference<AlertDialog> openDialog;
+    private static WeakReference<M3.Dialog> openDialog;
     private static WeakReference<Activity> openHost;
     private static long openingSince;
     private static final long OPENING_MS = 10_000;
-    /** How long "Check now" waits for a running daily check (two requests of up to 25 s each) before it shows what is stored. */
-    private static final long BUSY_WAIT_MS = 60_000;
+    /**
+     * How long "Check now" waits for a running daily check (GitHub with one redirect, /v1/apk and /v1/microg, up to
+     * 25 s each) before it shows what is stored.
+     */
+    private static final long BUSY_WAIT_MS = 100_000;
 
     private UpdateCheck() {
     }
@@ -148,13 +152,30 @@ public final class UpdateCheck {
         /** The APK the report server last offered: its patches version, direct link and size (null, 0: none). */
         String apkVersion, apkUrl;
         long apkSize;
+        /**
+         * The report server's MicroG-RE notice (MicroGNotice, GET /v1/microg): the bad versions (to: null up to now),
+         * the version to use, a link, the notes and when the owner set it; all null: none.
+         */
+        String microgFrom, microgTo, microgUse, microgUrl, microgNoteTh, microgNoteEn, microgSetAt;
+        /** The server's last answer about it and the last failure (wall clock, 0: none) and why. */
+        long microgCheckedAt, microgFailedAt;
+        String microgFailure;
+        /** MicroG-RE's version at the last answer ("" when not installed or another build). */
+        String microgAskedFor;
+        /** The notice last shown (MicroGNotice.shownKey). */
+        String microgShown;
 
         JSONObject toJson() throws JSONException {
             return new JSONObject().put("auto", auto).put("checked_at", checkedAt).put("failed_at", failedAt)
                     .putOpt("failure", failure).putOpt("tag", tag).putOpt("latest", latest)
                     .putOpt("published_at", publishedAt).putOpt("notes", notes)
                     .put("no_release", noRelease).putOpt("etag", etag).putOpt("notified", notified)
-                    .putOpt("apk_version", apkVersion).putOpt("apk_url", apkUrl).put("apk_size", apkSize);
+                    .putOpt("apk_version", apkVersion).putOpt("apk_url", apkUrl).put("apk_size", apkSize)
+                    .putOpt("microg_from", microgFrom).putOpt("microg_to", microgTo).putOpt("microg_use", microgUse)
+                    .putOpt("microg_url", microgUrl).putOpt("microg_note_th", microgNoteTh).putOpt("microg_note_en", microgNoteEn)
+                    .putOpt("microg_set_at", microgSetAt).put("microg_checked_at", microgCheckedAt)
+                    .put("microg_failed_at", microgFailedAt).putOpt("microg_failure", microgFailure)
+                    .putOpt("microg_asked_for", microgAskedFor).putOpt("microg_shown", microgShown);
         }
 
         /**
@@ -180,6 +201,18 @@ public final class UpdateCheck {
                 state.apkVersion = text(json, "apk_version");
                 state.apkUrl = text(json, "apk_url");
                 state.apkSize = json.optLong("apk_size", 0);
+                state.microgFrom = text(json, "microg_from");
+                state.microgTo = text(json, "microg_to");
+                state.microgUse = text(json, "microg_use");
+                state.microgUrl = text(json, "microg_url");
+                state.microgNoteTh = text(json, "microg_note_th");
+                state.microgNoteEn = text(json, "microg_note_en");
+                state.microgSetAt = text(json, "microg_set_at");
+                state.microgCheckedAt = json.optLong("microg_checked_at", 0);
+                state.microgFailedAt = json.optLong("microg_failed_at", 0);
+                state.microgFailure = text(json, "microg_failure");
+                state.microgAskedFor = text(json, "microg_asked_for");
+                state.microgShown = text(json, "microg_shown");
             } catch (JSONException | RuntimeException error) {
                 return unreadable();
             }
@@ -771,10 +804,15 @@ public final class UpdateCheck {
 
     /** GET [server]/v1/apk with the app key (as reports are sent); no redirect is followed. Never throws. */
     static OfferResponse fetchOffer(String server, String key, String userAgent) {
+        return fetchServer(server, "/v1/apk", key, userAgent);
+    }
+
+    /** GET [server][path] with the app key; no redirect is followed; a 200 body of at most 16 KB. Never throws. */
+    static OfferResponse fetchServer(String server, String path, String key, String userAgent) {
         OfferResponse response = new OfferResponse();
         HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL(server + "/v1/apk").openConnection();
+            connection = (HttpURLConnection) new URL(server + path).openConnection();
             connection.setRequestMethod("GET");
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
@@ -830,17 +868,33 @@ public final class UpdateCheck {
             response = fetch(api, etag, "MapsCar/" + installed());
         }
         OfferResponse offer = asksServer(sameSigner(context)) ? fetchOffer(ReportPatch.URL, ReportPatch.KEY, "MapsCar/" + installed()) : null;
+        String microg = MicroGNotice.installedVersion(context);
+        OfferResponse notice = MicroGNotice.asks() ? fetchServer(ReportPatch.URL, MicroGNotice.PATH, ReportPatch.KEY, "MapsCar/" + installed()) : null;
         long now = System.currentTimeMillis();
-        String[] what = new String[2];
+        String[] what = new String[3];
         State after = update(context, state -> {
             what[0] = apply(state, response, now);
             if (offer != null) what[1] = applyOffer(state, offer);
+            if (notice != null) what[2] = MicroGNotice.apply(state, notice, microg, now);
         });
         String installed = installed();
         Integer order = after == null || after.latest == null ? null : compare(after.latest, installed);
         ReportLog.i(TAG, "Update check: " + what[0] + "; installed " + installed + (order == null ? "" : order > 0 ? ", a newer release"
-                : order == 0 ? ", the latest" : ", newer than the release") + (what[1] == null ? "" : "; " + what[1]));
+                : order == 0 ? ", the latest" : ", newer than the release") + (what[1] == null ? "" : "; " + what[1])
+                + (what[2] == null ? "" : "; " + what[2] + "; MicroG-RE " + (microg == null ? "none" : microg)));
+        if (after != null) MicroGNotice.afterCheck(context, after);
         return after;
+    }
+
+    /** Between update checks: only the MicroG-RE notice (MicroGNotice), off the main thread. */
+    private static void checkMicroG(Context context) {
+        String microg = MicroGNotice.installedVersion(context);
+        OfferResponse notice = fetchServer(ReportPatch.URL, MicroGNotice.PATH, ReportPatch.KEY, "MapsCar/" + installed());
+        long now = System.currentTimeMillis();
+        String[] what = new String[1];
+        State after = update(context, state -> what[0] = MicroGNotice.apply(state, notice, microg, now));
+        ReportLog.i(TAG, "MicroG-RE check: " + what[0] + "; MicroG-RE " + (microg == null ? "none" : microg));
+        if (after != null) MicroGNotice.afterCheck(context, after);
     }
 
     /** A check from the dialog: none without a network; otherwise the request decides. */
@@ -890,11 +944,18 @@ public final class UpdateCheck {
         }
     }
 
-    /** One automatic look; true when a due check waits for a network. */
+    /**
+     * One automatic look; true when a due check waits for a network. Between update checks only the MicroG-RE notice
+     * is asked for when it is due (MicroGNotice.due).
+     */
     private static boolean automatic(Context app) {
         if (SafeMode.automatic()) return false;
         State state = read(app);
-        if (!state.auto || !due(state, System.currentTimeMillis())) return false;
+        if (!state.auto) return false;
+        long now = System.currentTimeMillis();
+        boolean updateDue = due(state, now);
+        boolean noticeDue = !updateDue && MicroGNotice.asks() && MicroGNotice.due(state, MicroGNotice.installedVersion(app), now);
+        if (!updateDue && !noticeDue) return false;
         ReportDiagnostics.NetworkState network = ReportDiagnostics.readNetwork(app);
         boolean known = network != null;
         if (dailyWaits(known, known ? network.type : null, known && network.validated, validationWaits)) {
@@ -904,9 +965,13 @@ public final class UpdateCheck {
         validationWaits = 0;
         if (!checking.compareAndSet(false, true)) return false;
         try {
-            State after = check(app);
-            // Still "checking" while it notifies, so a dialog waiting for this check sees the notification first.
-            if (after != null) notifyIfNewer(app, after);
+            if (noticeDue) {
+                checkMicroG(app);
+            } else {
+                State after = check(app);
+                // Still "checking" while it notifies, so a dialog waiting for this check sees the notification first.
+                if (after != null) notifyIfNewer(app, after);
+            }
         } finally {
             checking.set(false);
         }
@@ -1022,7 +1087,7 @@ public final class UpdateCheck {
             return;
         }
         // A dialog removed with its activity keeps isShowing(), so its activity must still be alive too.
-        AlertDialog open = openDialog == null ? null : openDialog.get();
+        M3.Dialog open = openDialog == null ? null : openDialog.get();
         Activity owner = openHost == null ? null : openHost.get();
         if (open != null && open.isShowing() && owner != null && !owner.isFinishing() && !owner.isDestroyed()) return;
         long now = SystemClock.elapsedRealtime();
@@ -1049,7 +1114,7 @@ public final class UpdateCheck {
     private static final class InstallRow {
         final Context context;
         final TextView action, status;
-        AlertDialog dialog;
+        M3.Dialog dialog;
         Offer offer;
 
         InstallRow(Context context, TextView action, TextView status) {
@@ -1101,7 +1166,7 @@ public final class UpdateCheck {
             boolean thai = UiDensityPatch.isThai(host);
             String projectUrl = BuildConfig.MAPS_CAR_PROJECT_URL;
             String page = projectUrl + PAGE_ANCHOR;
-            AlertDialog.Builder builder = new AlertDialog.Builder(host).setTitle(getSettingsTitle(host));
+            M3.Builder builder = new M3.Builder(host).setTitle(getSettingsTitle(host));
             ReportPatch.Views views = new ReportPatch.Views(builder.getContext());
             int screen = Math.min(host.getResources().getDisplayMetrics().widthPixels, host.getResources().getDisplayMetrics().heightPixels);
             // From the window's width, not the orientation: a half screen is "landscape" too (ReportPatch.QrLayout).
@@ -1149,12 +1214,23 @@ public final class UpdateCheck {
                 top.addView(words);
             }
             content.addView(top);
-            CheckBox auto = new CheckBox(views.themed);
-            auto.setText(asks ? (thai ? "ตรวจอัตโนมัติวันละครั้ง (ติดต่อ GitHub และเซิร์ฟเวอร์รายงาน)" : "Check once a day (contacts GitHub and the report server)")
+            // A switch row (M3): the text, then the switch; the whole row turns it.
+            LinearLayout autoRow = views.horizontal();
+            autoRow.setMinimumHeight(views.px(56));
+            M3.selectable(autoRow, views.colors);
+            TextView autoText = views.text(16, views.primary, false);
+            // The report server is asked for the APK (asks) or for the MicroG-RE notice (MicroGNotice), which every
+            // build with a server asks.
+            autoText.setText(asks || MicroGNotice.asks() ? (thai ? "ตรวจอัตโนมัติวันละครั้ง (ติดต่อ GitHub และเซิร์ฟเวอร์รายงาน)" : "Check once a day (contacts GitHub and the report server)")
                     : thai ? "ตรวจอัตโนมัติวันละครั้ง (ติดต่อ GitHub)" : "Check once a day (contacts GitHub)");
-            auto.setTextColor(views.primary);
+            autoText.setPadding(0, 0, views.px(16), 0);
+            autoRow.addView(autoText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            M3.Switch auto = views.toggle();
             auto.setChecked(state.auto);
-            auto.setMinHeight(views.px(48));
+            auto.setClickable(false);
+            auto.setFocusable(false);
+            autoRow.addView(auto, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            autoRow.setOnClickListener(row -> auto.toggle());
             Context app = host.getApplicationContext();
             // What the dialog shows, for the Settings row's subtitle after a change.
             State[] shown = {state};
@@ -1166,9 +1242,9 @@ public final class UpdateCheck {
                 String after = rowNow(shown[0], thai);
                 if (updateRow(host, container, rowText[0], after)) rowText[0] = after;
             });
-            LinearLayout.LayoutParams autoLayout = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams autoLayout = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             autoLayout.topMargin = views.px(12);
-            content.addView(auto, autoLayout);
+            content.addView(autoRow, autoLayout);
             ScrollView root = new ScrollView(views.themed);
             root.addView(content);
             builder.setView(root)
@@ -1180,7 +1256,7 @@ public final class UpdateCheck {
             if (ReportPatch.hasBrowser(host, view)) {
                 builder.setNegativeButton(thai ? "เปิดในเบราว์เซอร์" : "Open in browser", (dialog, which) -> ReportPatch.openLink(host, view, thai));
             }
-            AlertDialog dialog = builder.create();
+            M3.Dialog dialog = builder.create();
             install.dialog = dialog;
             // Closing the dialog stops a download (an install Android already has goes on).
             dialog.setOnDismissListener(closed -> ApkInstaller.cancel());
@@ -1189,7 +1265,7 @@ public final class UpdateCheck {
             ReportLog.i(TAG, "Update dialog: " + (!asks ? "server not asked" : install.offer != null ? "APK " + install.offer.version + " to install"
                     : "no APK to install") + ", signer " + (sameSigner == null ? "unreadable or not set" : sameSigner ? "same" : "different")
                     + ", " + layout.describe(views));
-            Button check = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+            Button check = dialog.getButton(M3.Dialog.BUTTON_NEUTRAL);
             if (check != null) check.setOnClickListener(button -> checkFromDialog(host, container, dialog, message, check, shown, rowText, thai, asks, install));
             openDialog = new WeakReference<>(dialog);
             openHost = new WeakReference<>(host);
@@ -1203,7 +1279,7 @@ public final class UpdateCheck {
      * "Check now": a check off the main thread, then the dialog, the Settings row and the report screen show its
      * result. While a daily check runs, it waits for that one (up to 60 s) and shows what it stored.
      */
-    private static void checkFromDialog(Activity host, View container, AlertDialog dialog, TextView message, Button button,
+    private static void checkFromDialog(Activity host, View container, M3.Dialog dialog, TextView message, Button button,
                                         State[] shown, String[] rowText, boolean thai, boolean asks, InstallRow install) {
         boolean own = checking.compareAndSet(false, true);
         button.setEnabled(false);
@@ -1235,7 +1311,7 @@ public final class UpdateCheck {
         }
     }
 
-    private static void showResult(Activity host, View container, AlertDialog dialog, TextView message, Button button, State[] shown,
+    private static void showResult(Activity host, View container, M3.Dialog dialog, TextView message, Button button, State[] shown,
                                    String[] rowText, State result, boolean thai, boolean asks, InstallRow install) {
         try {
             Context app = host.getApplicationContext();
