@@ -14,11 +14,25 @@ import android.os.RemoteException;
 import com.gl.mapbridge.IGlMapBridgeCallback;
 import com.gl.mapbridge.IGlMapBridgeService;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
-/** The Launcher v1 endpoint. Search and route sync remain unavailable pending Maps data hooks. */
+/**
+ * GL Launcher Binder v1 endpoint.
+ * - routeSync: enabled, fed by CarNavUiState (jdb) constructor hook.
+ * - searchAlongRoute / searchNearby / addWaypoint / avoidTolls: disabled (NOT_READY) until
+ *   programmatic search execution hooks are verified on the target head unit.
+ */
 public final class GlMapBridgeService extends Service {
     private static final int VERSION = 1;
     private static final String LAUNCHER_PACKAGE = "com.gl.launcher";
@@ -27,10 +41,93 @@ public final class GlMapBridgeService extends Service {
             "219ca207f340b2ef2081deaca6231a83953f204e8ffb5addc991eee3e09b6ecc";
     private static final long PROCESS_EPOCH = new SecureRandom().nextLong() >>> 1 | 1L;
 
-    private final Object sessionLock = new Object();
-    private Session session;
+    private static final String[] EMPTY_STRINGS = new String[0];
+    private static final double[] EMPTY_DOUBLES = new double[0];
 
-    private final class Session implements IBinder.DeathRecipient {
+    private static final Object STATE_LOCK = new Object();
+    private static final AtomicLong SEQUENCE_GEN = new AtomicLong(0L);
+    private static volatile DestinationSnapshot currentDestination;
+    private static Session activeSession;
+
+    private static final ExecutorService DISPATCH_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "GlMapBridgeDispatch");
+        t.setDaemon(true);
+        return t;
+    });
+
+    // Cached reflection handles for CarNavUiState (jdb), RouteDescription (nbm), WaypointInfo (ikq), LatLng (uhg).
+    // Verified at patch time by GlMapBridgeOverlayPatch against 26.10.120003.E.
+    private static volatile Field jdbDestinationsField;
+    private static volatile Field jdbNavStateField;
+    private static volatile Field jdbRouteDescField;
+    private static volatile Field jdbIsReroutingField;
+    private static volatile Field nbmRouteIdField;
+    private static volatile Field ikqTitleField;
+    private static volatile Field ikqSubtitleField;
+    private static volatile Field ikqQueryField;
+    private static volatile Method ikqLatLngMethod;
+    private static volatile Field uhgLatField;
+    private static volatile Field uhgLonField;
+
+    static final class PlacePoint {
+        final String name;
+        final double lat;
+        final double lon;
+
+        PlacePoint(String name, double lat, double lon) {
+            this.name = name != null ? name : "";
+            this.lat = lat;
+            this.lon = lon;
+        }
+    }
+
+    static final class DestinationSnapshot {
+        final String routeId;
+        final long sequence;
+        final String status;
+        final String destName;
+        final double destLat;
+        final double destLon;
+        final String[] wpNames;
+        final double[] wpLats;
+        final double[] wpLons;
+
+        DestinationSnapshot(
+                String routeId,
+                long sequence,
+                String status,
+                String destName,
+                double destLat,
+                double destLon,
+                String[] wpNames,
+                double[] wpLats,
+                double[] wpLons
+        ) {
+            this.routeId = routeId != null ? routeId : "";
+            this.sequence = sequence;
+            this.status = status;
+            this.destName = destName != null ? destName : "";
+            this.destLat = destLat;
+            this.destLon = destLon;
+            this.wpNames = wpNames != null ? wpNames : EMPTY_STRINGS;
+            this.wpLats = wpLats != null ? wpLats : EMPTY_DOUBLES;
+            this.wpLons = wpLons != null ? wpLons : EMPTY_DOUBLES;
+        }
+
+        boolean sameContent(DestinationSnapshot other) {
+            if (other == null) return false;
+            return routeId.equals(other.routeId)
+                    && status.equals(other.status)
+                    && destName.equals(other.destName)
+                    && Double.doubleToLongBits(destLat) == Double.doubleToLongBits(other.destLat)
+                    && Double.doubleToLongBits(destLon) == Double.doubleToLongBits(other.destLon)
+                    && Arrays.equals(wpNames, other.wpNames)
+                    && Arrays.equals(wpLats, other.wpLats)
+                    && Arrays.equals(wpLons, other.wpLons);
+        }
+    }
+
+    private static final class Session implements IBinder.DeathRecipient {
         final int uid;
         final String nonce;
         final IGlMapBridgeCallback callback;
@@ -45,10 +142,284 @@ public final class GlMapBridgeService extends Service {
 
         @Override
         public void binderDied() {
-            synchronized (sessionLock) {
-                if (session == this) session = null;
+            synchronized (STATE_LOCK) {
+                if (activeSession == this) {
+                    activeSession = null;
+                }
             }
         }
+    }
+
+    /**
+     * Hook target invoked at the end of CarNavUiState (jdb) constructor.
+     * Never throws so it cannot disrupt Google Maps navigation.
+     */
+    public static void onCarNavUiState(Object carNavUiState) {
+        if (carNavUiState == null) return;
+        try {
+            Class<?> jdbClass = carNavUiState.getClass();
+            Field navStateField = jdbNavStateField;
+            if (navStateField == null) {
+                navStateField = resolveField(jdbClass, "c");
+                jdbNavStateField = navStateField;
+            }
+            Object navState = navStateField.get(carNavUiState);
+            if (navState == null) {
+                // Intermediate CarNavUiState before navigationState is computed; ignore.
+                return;
+            }
+            String navStateName = navState.toString();
+
+            Field reroutingField = jdbIsReroutingField;
+            if (reroutingField == null) {
+                reroutingField = resolveField(jdbClass, "l");
+                jdbIsReroutingField = reroutingField;
+            }
+            boolean isRerouting = reroutingField.getBoolean(carNavUiState);
+
+            Field routeDescField = jdbRouteDescField;
+            if (routeDescField == null) {
+                routeDescField = resolveField(jdbClass, "e");
+                jdbRouteDescField = routeDescField;
+            }
+            Object routeDesc = routeDescField.get(carNavUiState);
+            String routeId = extractRouteId(routeDesc);
+
+            Field destsField = jdbDestinationsField;
+            if (destsField == null) {
+                destsField = resolveField(jdbClass, "b");
+                jdbDestinationsField = destsField;
+            }
+            Object rawList = destsField.get(carNavUiState);
+            List<PlacePoint> places = extractPlaces(rawList);
+
+            publishNavigationState(navStateName, routeId, isRerouting, places);
+        } catch (Throwable ignored) {
+            // Never propagate hook errors into Maps.
+        }
+    }
+
+    static DestinationSnapshot publishNavigationState(
+            String navStateName,
+            String routeId,
+            boolean isRerouting,
+            List<PlacePoint> destinations
+    ) {
+        if (navStateName == null) return null;
+
+        final DestinationSnapshot emitted;
+        final Session targetSession;
+        synchronized (STATE_LOCK) {
+            DestinationSnapshot prev = currentDestination;
+            String prevStatus = prev != null ? prev.status : "IDLE";
+            String fallbackRouteId = prev != null ? prev.routeId : "";
+            String effectiveRouteId = (routeId != null && !routeId.trim().isEmpty())
+                    ? routeId.trim()
+                    : fallbackRouteId;
+
+            DestinationSnapshot candidate;
+            if ("FreeNav".equals(navStateName)) {
+                if ("ACTIVE".equals(prevStatus) || "REROUTING".equals(prevStatus)) {
+                    candidate = new DestinationSnapshot(
+                            fallbackRouteId, 0L, "CANCELLED",
+                            "", 0.0, 0.0, EMPTY_STRINGS, EMPTY_DOUBLES, EMPTY_DOUBLES
+                    );
+                } else {
+                    return null;
+                }
+            } else if ("ReachedDestination".equals(navStateName)) {
+                candidate = new DestinationSnapshot(
+                        effectiveRouteId, 0L, "ENDED",
+                        "", 0.0, 0.0, EMPTY_STRINGS, EMPTY_DOUBLES, EMPTY_DOUBLES
+                );
+            } else if ("ActiveGuidance".equals(navStateName)
+                    || "ApproachingDestination".equals(navStateName)
+                    || "PassedDestination".equals(navStateName)
+                    || "TooFarAwayFromDestination".equals(navStateName)) {
+                if (destinations == null || destinations.isEmpty()) {
+                    return null;
+                }
+                // CarNavUiState.currentDestinations lists [stop1, ..., finalDestination] in route order.
+                PlacePoint finalDest = destinations.get(destinations.size() - 1);
+                if (finalDest == null || !isValidWgs84(finalDest.lat, finalDest.lon)) {
+                    return null;
+                }
+
+                List<PlacePoint> validWaypoints = new ArrayList<>();
+                for (int i = 0; i < destinations.size() - 1; i++) {
+                    PlacePoint wp = destinations.get(i);
+                    if (wp != null && isValidWgs84(wp.lat, wp.lon)) {
+                        validWaypoints.add(wp);
+                    }
+                }
+                String[] wpNames = new String[validWaypoints.size()];
+                double[] wpLats = new double[validWaypoints.size()];
+                double[] wpLons = new double[validWaypoints.size()];
+                for (int i = 0; i < validWaypoints.size(); i++) {
+                    PlacePoint wp = validWaypoints.get(i);
+                    wpNames[i] = wp.name;
+                    wpLats[i] = wp.lat;
+                    wpLons[i] = wp.lon;
+                }
+
+                String status = isRerouting ? "REROUTING" : "ACTIVE";
+                candidate = new DestinationSnapshot(
+                        effectiveRouteId, 0L, status,
+                        finalDest.name, finalDest.lat, finalDest.lon,
+                        wpNames, wpLats, wpLons
+                );
+            } else {
+                return null;
+            }
+
+            if (candidate.sameContent(prev)) {
+                return null;
+            }
+
+            long seq = SEQUENCE_GEN.incrementAndGet();
+            emitted = new DestinationSnapshot(
+                    candidate.routeId, seq, candidate.status,
+                    candidate.destName, candidate.destLat, candidate.destLon,
+                    candidate.wpNames, candidate.wpLats, candidate.wpLons
+            );
+            currentDestination = emitted;
+            targetSession = activeSession;
+        }
+
+        if (targetSession != null) {
+            dispatchDestinationAsync(targetSession, emitted);
+        }
+        return emitted;
+    }
+
+    static DestinationSnapshot getCurrentDestinationForTest() {
+        return currentDestination;
+    }
+
+    static void resetStateForTest() {
+        synchronized (STATE_LOCK) {
+            currentDestination = null;
+            activeSession = null;
+            SEQUENCE_GEN.set(0L);
+        }
+    }
+
+    private static void dispatchDestinationAsync(final Session session, final DestinationSnapshot snap) {
+        DISPATCH_EXECUTOR.execute(() -> {
+            try {
+                session.callback.onDestinationChanged(
+                        VERSION,
+                        session.nonce,
+                        PROCESS_EPOCH,
+                        snap.routeId,
+                        snap.sequence,
+                        snap.status,
+                        snap.destName,
+                        snap.destLat,
+                        snap.destLon,
+                        snap.wpNames,
+                        snap.wpLats,
+                        snap.wpLons
+                );
+            } catch (Throwable ignored) {
+                // Dead binder or client error; DeathRecipient cleans up activeSession.
+            }
+        });
+    }
+
+    private static String extractRouteId(Object routeDesc) {
+        if (routeDesc == null) return "";
+        try {
+            Field f = nbmRouteIdField;
+            if (f == null) {
+                f = resolveField(routeDesc.getClass(), "ad");
+                nbmRouteIdField = f;
+            }
+            Object val = f.get(routeDesc);
+            return val instanceof String ? ((String) val).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static List<PlacePoint> extractPlaces(Object rawList) {
+        if (!(rawList instanceof List)) {
+            return Collections.emptyList();
+        }
+        List<?> items = (List<?>) rawList;
+        if (items.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<PlacePoint> out = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (item == null) continue;
+            try {
+                Class<?> ikqClass = item.getClass();
+                Method latLngMethod = ikqLatLngMethod;
+                if (latLngMethod == null) {
+                    latLngMethod = ikqClass.getMethod("j");
+                    latLngMethod.setAccessible(true);
+                    ikqLatLngMethod = latLngMethod;
+                }
+                Object uhg = latLngMethod.invoke(item);
+                if (uhg == null) continue;
+
+                Class<?> uhgClass = uhg.getClass();
+                Field latF = uhgLatField;
+                Field lonF = uhgLonField;
+                if (latF == null || lonF == null) {
+                    latF = resolveField(uhgClass, "a");
+                    lonF = resolveField(uhgClass, "b");
+                    uhgLatField = latF;
+                    uhgLonField = lonF;
+                }
+                double lat = latF.getDouble(uhg);
+                double lon = lonF.getDouble(uhg);
+                if (!isValidWgs84(lat, lon)) continue;
+
+                String name = extractWaypointName(ikqClass, item);
+                out.add(new PlacePoint(name, lat, lon));
+            } catch (Throwable ignored) {
+                // Skip malformed entry safely.
+            }
+        }
+        return out;
+    }
+
+    private static String extractWaypointName(Class<?> ikqClass, Object ikq) throws IllegalAccessException, NoSuchFieldException {
+        Field titleF = ikqTitleField;
+        Field subF = ikqSubtitleField;
+        Field queryF = ikqQueryField;
+        if (titleF == null || subF == null || queryF == null) {
+            titleF = resolveField(ikqClass, "b");
+            subF = resolveField(ikqClass, "c");
+            queryF = resolveField(ikqClass, "a");
+            ikqTitleField = titleF;
+            ikqSubtitleField = subF;
+            ikqQueryField = queryF;
+        }
+        String title = asTrimmedString(titleF.get(ikq));
+        if (!title.isEmpty()) return title;
+        String subtitle = asTrimmedString(subF.get(ikq));
+        if (!subtitle.isEmpty()) return subtitle;
+        return asTrimmedString(queryF.get(ikq));
+    }
+
+    private static String asTrimmedString(Object value) {
+        return value instanceof String ? ((String) value).trim() : "";
+    }
+
+    private static Field resolveField(Class<?> cls, String name) throws NoSuchFieldException {
+        Field field = cls.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    static boolean isValidWgs84(double lat, double lon) {
+        return !Double.isNaN(lat) && !Double.isInfinite(lat)
+                && !Double.isNaN(lon) && !Double.isInfinite(lon)
+                && lat >= -90.0 && lat <= 90.0
+                && lon >= -180.0 && lon <= 180.0;
     }
 
     private final IGlMapBridgeService.Stub endpoint = new IGlMapBridgeService.Stub() {
@@ -56,17 +427,22 @@ public final class GlMapBridgeService extends Service {
         public Bundle handshake(int clientVersion, String nonce, IGlMapBridgeCallback callback)
                 throws RemoteException {
             int uid = verifyCaller();
-            if (clientVersion != VERSION) return handshakeReply("UNSUPPORTED_VERSION");
+            if (clientVersion != VERSION) return handshakeReply("UNSUPPORTED_VERSION", null);
             if (nonce == null || nonce.isEmpty() || nonce.length() > 128 || callback == null) {
                 throw new IllegalArgumentException("Invalid bridge session");
             }
             Session next = new Session(uid, nonce, callback);
-            synchronized (sessionLock) {
+            final DestinationSnapshot snapshot;
+            synchronized (STATE_LOCK) {
                 next.binder.linkToDeath(next, 0);
                 clearSessionLocked();
-                session = next;
+                activeSession = next;
+                snapshot = currentDestination;
             }
-            return handshakeReply("OK");
+            if (snapshot != null) {
+                dispatchDestinationAsync(next, snapshot);
+            }
+            return handshakeReply("OK", snapshot);
         }
 
         @Override
@@ -74,28 +450,27 @@ public final class GlMapBridgeService extends Service {
                 throws RemoteException {
             int uid = verifyCaller();
             Session current;
-            synchronized (sessionLock) {
+            synchronized (STATE_LOCK) {
                 current = requireSessionLocked(uid, nonce);
             }
-            // No asynchronous work or search data is queued before Maps hooks are enabled.
+            // Programmatic search execution via Maps internal search RPC (owo/otr) is not yet verified.
             current.callback.onSearchResult(VERSION, current.nonce, requestId,
                     searchStatus(version, requestId, query, limit),
-                    new String[0], new double[0], new double[0]);
+                    EMPTY_STRINGS, EMPTY_DOUBLES, EMPTY_DOUBLES);
         }
 
         @Override
         public void cancelSearch(String nonce, long requestId) {
             int uid = verifyCaller();
-            synchronized (sessionLock) {
+            synchronized (STATE_LOCK) {
                 requireSessionLocked(uid, nonce);
-                // Search returns immediately in this build, so there is no pending work to cancel.
             }
         }
 
         @Override
         public void unregisterCallback(String nonce, IGlMapBridgeCallback callback) {
             int uid = verifyCaller();
-            synchronized (sessionLock) {
+            synchronized (STATE_LOCK) {
                 Session current = requireSessionLocked(uid, nonce);
                 if (callback == null || current.binder != callback.asBinder()) {
                     throw new SecurityException("Bridge callback mismatch");
@@ -112,23 +487,26 @@ public final class GlMapBridgeService extends Service {
 
     @Override
     public void onDestroy() {
-        synchronized (sessionLock) {
+        synchronized (STATE_LOCK) {
             clearSessionLocked();
         }
         super.onDestroy();
     }
 
-    private Session requireSessionLocked(int uid, String nonce) {
-        if (session == null || session.uid != uid || !session.nonce.equals(nonce)) {
+    private static Session requireSessionLocked(int uid, String nonce) {
+        if (activeSession == null || activeSession.uid != uid || !activeSession.nonce.equals(nonce)) {
             throw new SecurityException("Bridge session mismatch");
         }
-        return session;
+        return activeSession;
     }
 
-    private void clearSessionLocked() {
-        if (session != null) {
-            session.binder.unlinkToDeath(session, 0);
-            session = null;
+    private static void clearSessionLocked() {
+        if (activeSession != null) {
+            try {
+                activeSession.binder.unlinkToDeath(activeSession, 0);
+            } catch (Throwable ignored) {
+            }
+            activeSession = null;
         }
     }
 
@@ -169,18 +547,32 @@ public final class GlMapBridgeService extends Service {
         return bytes;
     }
 
-    private static Bundle handshakeReply(String status) {
+    private static Bundle handshakeReply(String status, DestinationSnapshot snapshot) {
         Bundle capabilities = new Bundle();
         capabilities.putBoolean("searchAlongRoute", false);
         capabilities.putBoolean("searchNearby", false);
         capabilities.putBoolean("addWaypoint", false);
         capabilities.putBoolean("avoidTolls", false);
-        capabilities.putBoolean("routeSync", false);
+        capabilities.putBoolean("routeSync", true);
+
         Bundle result = new Bundle();
         result.putInt("version", VERSION);
         result.putString("status", status);
         result.putLong("sessionEpoch", PROCESS_EPOCH);
         result.putBundle("capabilities", capabilities);
+        if (snapshot != null && "OK".equals(status)) {
+            Bundle dest = new Bundle();
+            dest.putString("routeId", snapshot.routeId);
+            dest.putLong("sequence", snapshot.sequence);
+            dest.putString("status", snapshot.status);
+            dest.putString("destName", snapshot.destName);
+            dest.putDouble("destLat", snapshot.destLat);
+            dest.putDouble("destLon", snapshot.destLon);
+            dest.putStringArray("wpNames", snapshot.wpNames);
+            dest.putDoubleArray("wpLats", snapshot.wpLats);
+            dest.putDoubleArray("wpLons", snapshot.wpLons);
+            result.putBundle("currentDestination", dest);
+        }
         return result;
     }
 

@@ -1,5 +1,9 @@
 import com.android.build.api.dsl.ApplicationExtension
 
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}
+
 configure<ApplicationExtension> {
     namespace = "app.morphe.extension.mapsautomotive.bridge"
     compileSdk = 36
