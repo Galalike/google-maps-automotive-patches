@@ -7,13 +7,17 @@ import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.Compatibility
 import app.morphe.patcher.patch.FormFactor
 import app.morphe.patcher.patch.PatchException
+import app.morphe.patcher.patch.booleanOption
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.resourcePatch
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import java.util.Properties
 import java.util.logging.Logger
 
 private const val OVERLAY_TARGET_PACKAGE = "app.morphe.android.apps.maps.automotive"
@@ -21,8 +25,26 @@ private const val OVERLAY_BRIDGE_SERVICE = "app.morphe.extension.mapsautomotive.
 private const val OVERLAY_BRIDGE_SERVICE_DESC = "Lapp/morphe/extension/mapsautomotive/bridge/GlMapBridgeService;"
 private const val OVERLAY_LAUNCHER_PACKAGE = "com.gl.launcher"
 private const val CAR_NAV_UI_STATE_MARKER = "CarNavUiState(aggregatedNavigationState="
+private const val ACTIVITY_ROOT_MARKER = "Recent stopover card replug events"
+private const val SYMBOLS_ASSET_PATH = "assets/gl_bridge_symbols.properties"
 
 private val bridgeOverlayLogger = Logger.getLogger("app.morphe.patches.mapsautomotive.GlMapBridgeOverlayPatch")
+
+private object BridgeOverlaySymbolState {
+    val properties = LinkedHashMap<String, String>()
+
+    fun reset() {
+        properties.clear()
+    }
+
+    fun recordFeature(capability: String, enabled: Boolean, reason: String = "") {
+        properties["feature.$capability.enabled"] = enabled.toString()
+        properties["feature.$capability.mode"] = if (enabled) "NATIVE" else "DISABLED_SCHEMA_DRIFT"
+        if (!enabled && reason.isNotEmpty()) {
+            properties["feature.$capability.reason"] = reason
+        }
+    }
+}
 
 internal val patchedAutomotiveCompatibility = Compatibility(
     name = "Google Maps Automotive (Patched)",
@@ -41,6 +63,7 @@ internal val patchedAutomotiveCompatibility = Compatibility(
 
 private val glMapBridgeOverlayManifestPatch = resourcePatch {
     execute {
+        BridgeOverlaySymbolState.reset()
         document("AndroidManifest.xml").use { document ->
             val manifest = document.documentElement
             val application = manifest.directChildren("application").single()
@@ -61,25 +84,154 @@ private val glMapBridgeOverlayManifestPatch = resourcePatch {
             }
         }
     }
+
+    finalize {
+        if (BridgeOverlaySymbolState.properties.isNotEmpty()) {
+            val target = get(SYMBOLS_ASSET_PATH, false)
+            target.parentFile.mkdirs()
+            val props = Properties()
+            BridgeOverlaySymbolState.properties.forEach { (k, v) -> props.setProperty(k, v) }
+            target.outputStream().use { out ->
+                props.store(out, "Generated at patch-time by GlMapBridgeOverlayPatch v2")
+            }
+            bridgeOverlayLogger.info(
+                "GL Map Bridge v2: wrote ${BridgeOverlaySymbolState.properties.size} symbol/feature entries to $SYMBOLS_ASSET_PATH",
+            )
+        }
+    }
 }
 
 @Suppress("unused")
 val glMapBridgeOverlayPatch = bytecodePatch(
     name = "GL Map Bridge (Patched Overlay)",
-    description = "Test overlay patch: injects the certificate-verified GL Launcher Binder v1 service, " +
-        "CarNavUiState real-destination sync hook, standalone Path A searchPlaces (qgc), and avoidTolls " +
-        "route options toggle into an already-patched app.morphe.android.apps.maps.automotive APK " +
-        "without re-applying core patches.",
+    description = "Injects the certificate-verified GL Launcher Binder v1+v2 Full Two-Way Bridge " +
+        "(CarNavUiState live telemetry, EV arrival SOC, frw native UI hook for Place Details & Search List, " +
+        "Path A++ Search Along Active Blue Route, 10 Native Commands, Route Options, Voice, Camera, and Crash Reporter) " +
+        "into an already-patched app.morphe.android.apps.maps.automotive APK.",
     default = false,
 ) {
     compatibleWith(patchedAutomotiveCompatibility)
     dependsOn(glMapBridgeOverlayManifestPatch)
     extendWith("extensions/gl-map-bridge.mpe")
 
+    val strictSchema by booleanOption(
+        key = "strictSchema",
+        default = false,
+        title = "Strict v2 Schema Verification",
+        description = "Fail patching if any Bridge v2 feature schema does not match the target Maps APK. " +
+            "When false, only drifted features are disabled cleanly (fail-soft).",
+    )
+
     execute {
-        hookCarNavUiState()
-        verifySearchPlacesPathASchema()
-        verifyAvoidTollsSchema()
+        val strict = strictSchema == true
+
+        // 1. Core v1+v2 hook: CarNavUiState (jdb.<init>)
+        val navHookOk = runFeatureCheck("routeSync", strict) {
+            hookCarNavUiState()
+        }
+        BridgeOverlaySymbolState.recordFeature("routeSync", navHookOk, if (navHookOk) "" else "SCHEMA_DRIFT")
+
+        val navTelOk = navHookOk && runFeatureCheck("navTelemetry", strict) {
+            verifyNavTelemetrySchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("navTelemetry", navTelOk, if (navTelOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("routePolylineRead", navTelOk, if (navTelOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("altRoutes", navTelOk, if (navTelOk) "" else "SCHEMA_DRIFT")
+
+        // 2. EV Telemetry (fkt.zW quv + fkt.nO fuu + allv/aiyv)
+        val evOk = runFeatureCheck("evTelemetry", strict) {
+            verifyEvTelemetrySchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("evTelemetry", evOk, if (evOk) "" else "SCHEMA_DRIFT")
+
+        // 3. Path A + Path A++ Search & SAR (qgc + pgb.I/L + algy.q)
+        val searchOk = runFeatureCheck("searchNearby", strict) {
+            verifySearchPlacesPathASchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("searchNearby", searchOk, if (searchOk) "" else "SCHEMA_DRIFT")
+
+        val sarOk = navTelOk && searchOk && runFeatureCheck("searchAlongRoute", strict) {
+            verifySearchAlongRouteSchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("searchAlongRoute", sarOk, if (sarOk) "" else "SCHEMA_DRIFT")
+
+        // 4. Route Options (Tolls + Highways + Ferries via ndl/ndt/mvp/qxo)
+        val routeOptsOk = runFeatureCheck("routeOptions", strict) {
+            verifyRouteOptionsFullSchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("avoidTolls", routeOptsOk, if (routeOptsOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("routeOptionsFull", routeOptsOk, if (routeOptsOk) "" else "SCHEMA_DRIFT")
+
+        // 5. Tier 1 Navigation Commands (hzn/hza/hzo/hzx/hzs + jez/jew + wmr)
+        val navCmdOk = runFeatureCheck("navCommands", strict) {
+            verifyNavigationCommandsSchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("nativeNavigate", navCmdOk, if (navCmdOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("addWaypoint", navCmdOk, if (navCmdOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("removeWaypoint", navCmdOk, if (navCmdOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("cancelNavigation", navCmdOk, if (navCmdOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("selectAlternateRoute", navCmdOk, if (navCmdOk) "" else "SCHEMA_DRIFT")
+
+        // 6. Voice Guidance (fkt.po xlt/xlu)
+        val voiceOk = runFeatureCheck("voiceGuidanceControl", strict) {
+            verifyVoiceGuidanceSchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("voiceGuidanceControl", voiceOk, if (voiceOk) "" else "SCHEMA_DRIFT")
+
+        // 7. Tier 2 Activity Root Hook (frw.<init>) -> Native UI Readers & Commands + Camera
+        val frwHookOk = runFeatureCheck("activityRoot", strict) {
+            hookActivityRootController()
+        }
+        val uiContextOk = frwHookOk && runFeatureCheck("nativeUi", strict) {
+            verifyNativeUiSchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("placeDetailsRead", uiContextOk, if (uiContextOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("nativeSearchListRead", uiContextOk, if (uiContextOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("openNativeSearch", uiContextOk, if (uiContextOk) "" else "SCHEMA_DRIFT")
+        BridgeOverlaySymbolState.recordFeature("selectNativeSearchResult", uiContextOk, if (uiContextOk) "" else "SCHEMA_DRIFT")
+
+        val cameraOk = frwHookOk && runFeatureCheck("mapCameraControl", strict) {
+            verifyMapCameraSchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("mapCameraControl", cameraOk, if (cameraOk) "" else "SCHEMA_DRIFT")
+    }
+}
+
+private inline fun runFeatureCheck(name: String, strict: Boolean, block: () -> Unit): Boolean {
+    return try {
+        block()
+        true
+    } catch (e: PatchException) {
+        if (strict) {
+            throw e
+        }
+        bridgeOverlayLogger.warning("GL Map Bridge v2 fail-soft disabled '$name': ${e.message}")
+        false
+    }
+}
+
+private fun BytecodePatchContext.requireClass(tag: String, type: String): ClassDef =
+    classDefByOrNull(type)
+        ?: throw PatchException("$tag: missing class $type")
+
+private fun requireField(tag: String, cls: ClassDef, name: String, type: String? = null) {
+    val f = cls.fields.firstOrNull { it.name == name }
+        ?: throw PatchException("$tag: missing field ${cls.type}->$name")
+    if (type != null && f.type != type) {
+        throw PatchException("$tag: expected ${cls.type}->$name:$type, found ${f.type}")
+    }
+}
+
+private fun requireMethod(tag: String, cls: ClassDef, name: String, params: List<String>, returnType: String) {
+    val matched = cls.methods.any { m ->
+        m.name == name &&
+            m.returnType == returnType &&
+            m.parameterTypes.map { it.toString() } == params
+    }
+    if (!matched) {
+        throw PatchException(
+            "$tag: missing method ${cls.type}->$name(${params.joinToString("")})$returnType",
+        )
     }
 }
 
@@ -106,7 +258,6 @@ private fun BytecodePatchContext.hookCarNavUiState() {
     val jdb = carNavUiStateClass
         ?: throw PatchException("CarNavUiState class not found (marker: $CAR_NAV_UI_STATE_MARKER)")
 
-    // Verify expected fields on CarNavUiState (b: destinations, c: navState, e: routeDesc, l: isRerouting)
     val fieldsByName = jdb.fields.associateBy { it.name }
     val destsField = fieldsByName["b"]
         ?: throw PatchException("Missing destinations field 'b' on ${jdb.type}")
@@ -120,7 +271,6 @@ private fun BytecodePatchContext.hookCarNavUiState() {
         throw PatchException("Expected boolean field 'l' on ${jdb.type}, found ${reroutingField.type}")
     }
 
-    // Verify routeId field 'ad: Ljava/lang/String;' on RouteDescription (nbm)
     val nbmClass = classDefByOrNull(routeDescField.type)
         ?: throw PatchException("RouteDescription class ${routeDescField.type} not found")
     val routeIdField = nbmClass.fields.firstOrNull { it.name == "ad" && it.type == "Ljava/lang/String;" }
@@ -149,7 +299,6 @@ private fun BytecodePatchContext.hookCarNavUiState() {
         throw PatchException("No return-void found in ${jdb.type}.<init>")
     }
 
-    // Insert bottom-up so indices remain valid
     for (retIdx in returnIndices.sortedDescending()) {
         mutableCtor.addInstructions(
             retIdx,
@@ -159,76 +308,184 @@ private fun BytecodePatchContext.hookCarNavUiState() {
     }
 
     bridgeOverlayLogger.info(
-        "GL Map Bridge overlay: hooked ${jdb.type}.<init> (this=v$thisReg, " +
+        "GL Map Bridge v2: hooked ${jdb.type}.<init> (this=v$thisReg, " +
             "routeDesc=${nbmClass.type}.${routeIdField.name}, returns=${returnIndices.size})",
     )
 }
 
 /**
- * Patch-time schema verification for standalone Path A searchPlaces (dedicated qgc from Dagger singleton fkt).
- * Fails fast during patching if target Maps APK obfuscation differs from 26.10.120003.E.
+ * Single Tier-2 bytecode hook at the end of Maps Activity root controller ({@code frw.<init>}).
+ * Unlocks native UI reads (Place Details, Visible Search List) and UI commands (Open Search,
+ * Select Result #N, Recenter, Overview, Zoom) via a WeakReference.
  */
+private fun BytecodePatchContext.hookActivityRootController() {
+    var frwClass: ClassDef? = null
+    classDefForEach { classDef ->
+        if (classDef.type.startsWith("Lapp/morphe/extension/")) return@classDefForEach
+        val hasMarker = classDef.methods.any { m ->
+            m.name == "<init>" &&
+                m.implementation?.instructions?.any { insn ->
+                    (insn as? ReferenceInstruction)?.reference
+                        ?.let { it as? StringReference }
+                        ?.string == ACTIVITY_ROOT_MARKER
+                } == true
+        }
+        if (hasMarker) {
+            if (frwClass != null) {
+                throw PatchException("Multiple Activity root controllers matched: ${frwClass!!.type}, ${classDef.type}")
+            }
+            frwClass = classDef
+        }
+    }
+
+    val frw = frwClass
+        ?: throw PatchException("Activity root controller (frw) not found (marker: $ACTIVITY_ROOT_MARKER)")
+
+    requireField("activityRoot", frw, "r", "Likx;")
+    requireField("activityRoot", frw, "j", "Lgan;")
+    requireField("activityRoot", frw, "g", "Ljez;")
+
+    val ctor = frw.methods.singleOrNull {
+        it.name == "<init>" && !AccessFlags.STATIC.isSet(it.accessFlags)
+    } ?: throw PatchException("Expected single <init> on ${frw.type}")
+
+    val mutableCtor = mutableMethodOf(ctor)
+    val impl = mutableCtor.implementation
+        ?: throw PatchException("Missing implementation for ${frw.type}.<init>")
+
+    val paramRegs = 1 + ctor.parameterTypes.sumOf {
+        if (it.toString() == "J" || it.toString() == "D") 2 else 1
+    }
+    val p0Reg = impl.registerCount - paramRegs
+    val returnIndices = impl.instructions.indices.filter {
+        impl.instructions[it].opcode == Opcode.RETURN_VOID
+    }
+    if (returnIndices.isEmpty()) {
+        throw PatchException("No return-void found in ${frw.type}.<init>")
+    }
+
+    for (retIdx in returnIndices.sortedDescending()) {
+        // Prefer the local register holding 'this' from the immediately preceding iput on frw
+        // if present; otherwise use p0Reg (never clobbered in frw.<init>).
+        var thisReg = p0Reg
+        if (retIdx > 0) {
+            val prev = impl.instructions[retIdx - 1]
+            if (prev is TwoRegisterInstruction && prev is ReferenceInstruction) {
+                val fRef = prev.reference as? FieldReference
+                if (fRef != null && fRef.definingClass == frw.type) {
+                    thisReg = prev.registerB
+                }
+            }
+        }
+        mutableCtor.addInstructions(
+            retIdx,
+            "invoke-static/range { v$thisReg .. v$thisReg }, " +
+                "$OVERLAY_BRIDGE_SERVICE_DESC->onActivityControllerCreated(Ljava/lang/Object;)V",
+        )
+    }
+
+    bridgeOverlayLogger.info(
+        "GL Map Bridge v2: hooked ${frw.type}.<init> (returns=${returnIndices.size}, p0=v$p0Reg)",
+    )
+}
+
+private fun BytecodePatchContext.verifyNavTelemetrySchema() {
+    val tag = "navTelemetry"
+    val fkt = requireClass(tag, "Lfkt;")
+    requireField(tag, fkt, "tu")
+    requireField(tag, requireClass(tag, "Ljdk;"), "e", "Laord;")
+
+    val jdb = requireClass(tag, "Ljdb;")
+    requireField(tag, jdb, "d", "Lwjl;")
+    requireField(tag, jdb, "f", "Ljava/lang/Integer;")
+    requireField(tag, jdb, "h", "Lj\$/time/Duration;")
+    requireField(tag, jdb, "i", "Ljava/lang/Integer;")
+    requireField(tag, jdb, "k", "Lj\$/time/Duration;")
+    requireField(tag, jdb, "m", "Lwvn;")
+
+    val wjl = requireClass(tag, "Lwjl;")
+    requireField(tag, wjl, "b", "Lnbm;")
+    requireField(tag, wjl, "c", "Lnby;")
+    requireField(tag, wjl, "h", "I")
+    requireField(tag, wjl, "l", "I")
+    requireField(tag, wjl, "m", "I")
+    requireField(tag, wjl, "n", "Lnar;")
+    requireField(tag, wjl, "o", "Lnar;")
+    requireMethod(tag, wjl, "f", listOf("F"), "Luib;")
+    requireMethod(tag, wjl, "i", emptyList(), "Ljava/lang/String;")
+
+    val uib = requireClass(tag, "Luib;")
+    requireMethod(tag, uib, "a", emptyList(), "I")
+    requireMethod(tag, uib, "b", listOf("I"), "Luhn;")
+
+    val wvn = requireClass(tag, "Lwvn;")
+    requireMethod(tag, wvn, "c", emptyList(), "Lnbn;")
+    requireMethod(tag, wvn, "d", emptyList(), "Lwjl;")
+    requireMethod(tag, wvn, "j", emptyList(), "[Lwjl;")
+    requireField(tag, requireClass(tag, "Lnak;"), "b", "I")
+
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified navTelemetry + polyline + altRoutes schema")
+}
+
+private fun BytecodePatchContext.verifyEvTelemetrySchema() {
+    val tag = "evTelemetry"
+    val fkt = requireClass(tag, "Lfkt;")
+    requireField(tag, fkt, "zW")
+    requireField(tag, fkt, "nO")
+
+    val quv = requireClass(tag, "Lquv;")
+    requireMethod(tag, quv, "b", listOf("Lallv;", "I", "Ljava/lang/Integer;"), "Lqut;")
+    requireField(tag, requireClass(tag, "Lqut;"), "b", "Lqus;")
+    requireField(tag, requireClass(tag, "Lqus;"), "f", "I")
+
+    val fuu = requireClass(tag, "Lfuu;")
+    requireMethod(tag, fuu, "a", emptyList(), "Laepy;")
+    requireField(tag, requireClass(tag, "Laepy;"), "c", "Laeqa;")
+    val aeqa = requireClass(tag, "Laeqa;")
+    requireField(tag, aeqa, "d", "Laepl;")
+    requireField(tag, aeqa, "e", "Laepl;")
+
+    val allv = requireClass(tag, "Lallv;")
+    requireMethod(tag, allv, "g", emptyList(), "I")
+    requireMethod(tag, allv, "h", listOf("I"), "Lnbd;")
+    requireField(tag, requireClass(tag, "Lnbd;"), "e", "Laiyv;")
+    requireMethod(tag, requireClass(tag, "Lnbm;"), "ap", listOf("Laiyv;"), "Z")
+
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified evTelemetry schema (quv/fuu/allv/aiyv)")
+}
+
 private fun BytecodePatchContext.verifySearchPlacesPathASchema() {
-    fun requireClass(type: String): ClassDef =
-        classDefByOrNull(type)
-            ?: throw PatchException("searchPlaces Path A: missing class $type")
+    val tag = "searchPlaces"
+    requireMethod(tag, requireClass(tag, "Lgtm;"), "l", emptyList(), "Lalnf;")
+    requireMethod(tag, requireClass(tag, "Lalnf;"), "kZ", emptyList(), "Ljava/lang/Object;")
 
-    fun requireField(cls: ClassDef, name: String, type: String? = null) {
-        val f = cls.fields.firstOrNull { it.name == name }
-            ?: throw PatchException("searchPlaces Path A: missing field ${cls.type}->$name")
-        if (type != null && f.type != type) {
-            throw PatchException("searchPlaces Path A: expected ${cls.type}->$name:$type, found ${f.type}")
-        }
-    }
-
-    fun requireMethod(cls: ClassDef, name: String, params: List<String>, returnType: String) {
-        val matched = cls.methods.any { m ->
-            m.name == name &&
-                m.returnType == returnType &&
-                m.parameterTypes.map { it.toString() } == params
-        }
-        if (!matched) {
-            throw PatchException(
-                "searchPlaces Path A: missing method ${cls.type}->$name(${params.joinToString("")})$returnType",
-            )
-        }
-    }
-
-    // 1. Application -> alnf -> fkt / fkx
-    requireMethod(requireClass("Lgtm;"), "l", emptyList(), "Lalnf;")
-    requireMethod(requireClass("Lalnf;"), "kZ", emptyList(), "Ljava/lang/Object;")
-
-    val fkt = requireClass("Lfkt;")
-    requireField(fkt, "a", "Lfkx;")
+    val fkt = requireClass(tag, "Lfkt;")
+    requireField(tag, fkt, "a", "Lfkx;")
     for (providerField in listOf(
         "c", "d", "e", "k", "N", "T", "V", "af", "ax", "aB", "aS", "bo", "bt", "fC", "ik", "jR", "so", "Ai",
     )) {
-        requireField(fkt, providerField)
+        requireField(tag, fkt, providerField)
     }
 
-    val fkx = requireClass("Lfkx;")
-    requireField(fkx, "f")
-    requireField(fkx, "g")
+    val fkx = requireClass(tag, "Lfkx;")
+    requireField(tag, fkx, "f")
+    requireField(tag, fkx, "g")
 
-    // 2. Dedicated qgc + helpers (yhv, adpc, alof, aloc)
-    requireClass("Laoaq;")
-    requireClass("Laloe;")
-    requireMethod(requireClass("Lalof;"), "<init>", listOf("Laloe;"), "V")
-    requireMethod(requireClass("Laloc;"), "a", listOf("Laloe;"), "Lalmf;")
+    requireClass(tag, "Laoaq;")
+    requireClass(tag, "Laloe;")
+    requireMethod(tag, requireClass(tag, "Lalof;"), "<init>", listOf("Laloe;"), "V")
+    requireMethod(tag, requireClass(tag, "Laloc;"), "a", listOf("Laloe;"), "Lalmf;")
+    requireMethod(tag, requireClass(tag, "Lyhv;"), "<init>", List(11) { "Laoaq;" }, "V")
     requireMethod(
-        requireClass("Lyhv;"),
-        "<init>",
-        List(11) { "Laoaq;" },
-        "V",
-    )
-    requireMethod(
-        requireClass("Ladpc;"),
+        tag,
+        requireClass(tag, "Ladpc;"),
         "<init>",
         listOf("Laoaq;", "Laoaq;", "Laoaq;", "Laoaq;", "Laoaq;", "[B", "[B"),
         "V",
     )
-    val qgc = requireClass("Lqgc;")
+    val qgc = requireClass(tag, "Lqgc;")
     requireMethod(
+        tag,
         qgc,
         "<init>",
         listOf(
@@ -237,133 +494,211 @@ private fun BytecodePatchContext.verifySearchPlacesPathASchema() {
         ),
         "V",
     )
-    requireMethod(qgc, "e", listOf("Lqfu;"), "V")
-    requireMethod(qgc, "a", listOf("Lqfu;"), "V")
+    requireMethod(tag, qgc, "e", listOf("Lqfu;"), "V")
+    requireMethod(tag, qgc, "a", listOf("Lqfu;"), "V")
 
-    // 3. Location (nza / oca)
-    requireMethod(requireClass("Lnza;"), "c", emptyList(), "Loca;")
-    val oca = requireClass("Loca;")
-    requireField(oca, "c", "D")
-    requireField(oca, "d", "D")
-    requireMethod(oca, "lx", emptyList(), "Lakig;")
+    requireMethod(tag, requireClass(tag, "Lnza;"), "c", emptyList(), "Loca;")
+    val oca = requireClass(tag, "Loca;")
+    requireField(tag, oca, "c", "D")
+    requireField(tag, oca, "d", "D")
+    requireMethod(tag, oca, "lx", emptyList(), "Lakig;")
 
-    // 4. Request protos (afok, afoj, afom, afon, jbq, aiue, afft, algy, fof, no, abfr)
-    val afok = requireClass("Lafok;")
-    requireField(afok, "a", "Lafok;")
-    requireField(afok, "b", "I")
-    requireField(afok, "c", "D")
-    requireField(afok, "d", "D")
-    requireField(afok, "e", "D")
+    val afok = requireClass(tag, "Lafok;")
+    requireField(tag, afok, "a", "Lafok;")
+    requireField(tag, afok, "b", "I")
+    requireField(tag, afok, "c", "D")
+    requireField(tag, afok, "d", "D")
+    requireField(tag, afok, "e", "D")
 
-    val afoj = requireClass("Lafoj;")
-    requireField(afoj, "a", "Lafoj;")
-    requireField(afoj, "b", "I")
-    requireField(afoj, "c", "Lafok;")
-    requireField(afoj, "d", "Lafom;")
-    requireField(afoj, "e", "Lafon;")
-    requireField(afoj, "f", "F")
+    val afoj = requireClass(tag, "Lafoj;")
+    requireField(tag, afoj, "a", "Lafoj;")
+    requireField(tag, afoj, "b", "I")
+    requireField(tag, afoj, "c", "Lafok;")
+    requireField(tag, afoj, "d", "Lafom;")
+    requireField(tag, afoj, "e", "Lafon;")
+    requireField(tag, afoj, "f", "F")
 
-    requireField(requireClass("Lafom;"), "a", "Lafom;")
-    requireField(requireClass("Lafon;"), "a", "Lafon;")
+    requireField(tag, requireClass(tag, "Lafom;"), "a", "Lafom;")
+    requireField(tag, requireClass(tag, "Lafon;"), "a", "Lafon;")
 
-    val jbq = requireClass("Ljbq;")
-    requireMethod(jbq, "<init>", listOf("Ljava/lang/Object;", "Ljava/lang/Object;", "Ljava/lang/Object;"), "V")
-    requireMethod(jbq, "m", emptyList(), "Laiue;")
+    val jbq = requireClass(tag, "Ljbq;")
+    requireMethod(tag, jbq, "<init>", listOf("Ljava/lang/Object;", "Ljava/lang/Object;", "Ljava/lang/Object;"), "V")
+    requireMethod(tag, jbq, "m", emptyList(), "Laiue;")
 
-    requireMethod(requireClass("Lafft;"), "t", emptyList(), "Lairk;")
-    val aiue = requireClass("Laiue;")
-    requireField(aiue, "b", "I")
-    requireField(aiue, "f", "Lairk;")
+    requireMethod(tag, requireClass(tag, "Lafft;"), "t", emptyList(), "Lairk;")
+    val aiue = requireClass(tag, "Laiue;")
+    requireField(tag, aiue, "b", "I")
+    requireField(tag, aiue, "f", "Lairk;")
 
-    val algy = requireClass("Lalgy;")
-    requireField(algy, "a", "Lalgy;")
-    requireField(algy, "b", "I")
-    requireField(algy, "d", "Ljava/lang/String;")
-    requireField(algy, "e", "Lafoj;")
-    requireField(algy, "g", "I")
-    requireField(algy, "h", "Lakig;")
-    requireField(algy, "n", "Laiue;")
+    val algy = requireClass(tag, "Lalgy;")
+    requireField(tag, algy, "a", "Lalgy;")
+    requireField(tag, algy, "b", "I")
+    requireField(tag, algy, "d", "Ljava/lang/String;")
+    requireField(tag, algy, "e", "Lafoj;")
+    requireField(tag, algy, "g", "I")
+    requireField(tag, algy, "h", "Lakig;")
+    requireField(tag, algy, "n", "Laiue;")
 
-    requireMethod(requireClass("Lfof;"), "<init>", emptyList(), "V")
-    requireField(requireClass("Labfr;"), "a", "Labfr;")
-    requireMethod(requireClass("Lno;"), "<init>", listOf("Laoaq;", "[B"), "V")
+    requireMethod(tag, requireClass(tag, "Lfof;"), "<init>", emptyList(), "V")
+    requireField(tag, requireClass(tag, "Labfr;"), "a", "Labfr;")
+    requireMethod(tag, requireClass(tag, "Lno;"), "<init>", listOf("Laoaq;", "[B"), "V")
 
-    // 5. qfu / qft / qfw / qga / fnv / uhg
-    val qfu = requireClass("Lqfu;")
-    requireMethod(
-        qfu,
-        "<init>",
-        listOf("Z", "Lno;", "Lalgy;", "Lfof;", "Lobw;", "Labpy;"),
-        "V",
-    )
-    requireField(qfu, "e", "Lqfw;")
-    requireField(qfu, "f", "Lqft;")
+    val qfu = requireClass(tag, "Lqfu;")
+    requireMethod(tag, qfu, "<init>", listOf("Z", "Lno;", "Lalgy;", "Lfof;", "Lobw;", "Labpy;"), "V")
+    requireField(tag, qfu, "e", "Lqfw;")
+    requireField(tag, qfu, "f", "Lqft;")
 
-    val qft = requireClass("Lqft;")
-    requireMethod(qft, "a", listOf("Lqfu;"), "V")
-    requireMethod(qft, "b", listOf("Lqfu;"), "V")
-    requireMethod(qft, "c", listOf("Lqfu;", "Lamce;"), "V")
+    val qft = requireClass(tag, "Lqft;")
+    requireMethod(tag, qft, "a", listOf("Lqfu;"), "V")
+    requireMethod(tag, qft, "b", listOf("Lqfu;"), "V")
+    requireMethod(tag, qft, "c", listOf("Lqfu;", "Lamce;"), "V")
 
-    val qfw = requireClass("Lqfw;")
-    requireMethod(qfw, "m", emptyList(), "Z")
-    requireMethod(qfw, "d", emptyList(), "I")
-    requireMethod(qfw, "g", listOf("I"), "Lqga;")
+    val qfw = requireClass(tag, "Lqfw;")
+    requireMethod(tag, qfw, "m", emptyList(), "Z")
+    requireMethod(tag, qfw, "d", emptyList(), "I")
+    requireMethod(tag, qfw, "g", listOf("I"), "Lqga;")
 
-    val qga = requireClass("Lqga;")
-    requireMethod(qga, "a", emptyList(), "Z")
-    requireMethod(qga, "b", emptyList(), "Lfnv;")
+    val qga = requireClass(tag, "Lqga;")
+    requireMethod(tag, qga, "a", emptyList(), "Z")
+    requireMethod(tag, qga, "b", emptyList(), "Lfnv;")
 
-    val fnv = requireClass("Lfnv;")
-    requireMethod(fnv, "j", emptyList(), "Luhg;")
-    requireMethod(fnv, "Q", listOf("Z"), "Ljava/lang/String;")
-    requireMethod(fnv, "G", emptyList(), "Ljava/lang/String;")
-    requireMethod(fnv, "R", emptyList(), "Ljava/lang/String;")
+    val fnv = requireClass(tag, "Lfnv;")
+    requireMethod(tag, fnv, "j", emptyList(), "Luhg;")
+    requireMethod(tag, fnv, "Q", listOf("Z"), "Ljava/lang/String;")
+    requireMethod(tag, fnv, "G", emptyList(), "Ljava/lang/String;")
+    requireMethod(tag, fnv, "R", emptyList(), "Ljava/lang/String;")
 
-    val uhg = requireClass("Luhg;")
-    requireField(uhg, "a", "D")
-    requireField(uhg, "b", "D")
+    val uhg = requireClass(tag, "Luhg;")
+    requireField(tag, uhg, "a", "D")
+    requireField(tag, uhg, "b", "D")
 
-    bridgeOverlayLogger.info("GL Map Bridge overlay: verified searchPlaces Path A schema (fkt/qgc/algy/qfu/qft/qfw/fnv)")
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified searchPlaces Path A schema")
 }
 
-/**
- * Patch-time schema verification for avoidTolls toggle via Dagger singletons fkt.wz (ndt) + fkt.W (qxo).
- */
-private fun BytecodePatchContext.verifyAvoidTollsSchema() {
-    fun requireClass(type: String): ClassDef =
-        classDefByOrNull(type)
-            ?: throw PatchException("avoidTolls: missing class $type")
+private fun BytecodePatchContext.verifySearchAlongRouteSchema() {
+    val tag = "searchAlongRoute"
+    val pgb = requireClass(tag, "Lpgb;")
+    requireMethod(tag, pgb, "I", listOf("Lwjl;"), "Laiyw;")
+    requireMethod(tag, pgb, "L", listOf("Lwjl;", "Loca;", "Z", "Laiyw;", "Lpvn;"), "Laiur;")
+    val aius = requireClass(tag, "Laius;")
+    requireField(tag, aius, "a", "Laius;")
+    requireField(tag, aius, "b", "I")
+    requireField(tag, aius, "c", "I")
+    requireField(tag, aius, "d", "Ljava/lang/Object;")
+    requireField(tag, aius, "e", "Z")
+    requireField(tag, aius, "h", "I")
+    requireField(tag, aius, "i", "Z")
+    requireField(tag, requireClass(tag, "Lalgy;"), "q", "Laius;")
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified Path A++ SAR schema (pgb.I/L + algy.q + aius)")
+}
 
-    fun requireField(cls: ClassDef, name: String, type: String? = null) {
-        val f = cls.fields.firstOrNull { it.name == name }
-            ?: throw PatchException("avoidTolls: missing field ${cls.type}->$name")
-        if (type != null && f.type != type) {
-            throw PatchException("avoidTolls: expected ${cls.type}->$name:$type, found ${f.type}")
-        }
-    }
+private fun BytecodePatchContext.verifyRouteOptionsFullSchema() {
+    val tag = "routeOptions"
+    val fkt = requireClass(tag, "Lfkt;")
+    requireField(tag, fkt, "wz")
+    requireField(tag, fkt, "W")
 
-    fun requireMethod(cls: ClassDef, name: String, params: List<String>, returnType: String) {
-        val matched = cls.methods.any { m ->
-            m.name == name &&
-                m.returnType == returnType &&
-                m.parameterTypes.map { it.toString() } == params
-        }
-        if (!matched) {
-            throw PatchException(
-                "avoidTolls: missing method ${cls.type}->$name(${params.joinToString("")})$returnType",
-            )
-        }
-    }
+    val ndl = requireClass(tag, "Lndl;")
+    requireField(tag, ndl, "c", "Lndl;") // AVOID_HIGHWAYS
+    requireField(tag, ndl, "d", "Lndl;") // AVOID_TOLLS
+    requireField(tag, ndl, "f", "Lndl;") // AVOID_FERRIES
 
-    val fkt = requireClass("Lfkt;")
-    requireField(fkt, "wz")
-    requireField(fkt, "W")
+    val ndt = requireClass(tag, "Lndt;")
+    requireMethod(tag, ndt, "b", emptyList(), "Ljava/util/EnumSet;")
+    requireMethod(tag, ndt, "c", listOf("Ljava/util/Map;"), "V")
+    requireMethod(tag, requireClass(tag, "Lmvp;"), "c", listOf("Ljava/util/EnumMap;"), "Lmvp;")
+    requireClass(tag, "Lqxr;")
+    requireMethod(tag, requireClass(tag, "Lqxo;"), "c", listOf("Lqxr;"), "V")
 
-    requireField(requireClass("Lndl;"), "d", "Lndl;")
-    requireMethod(requireClass("Lndt;"), "c", listOf("Ljava/util/Map;"), "V")
-    requireMethod(requireClass("Lmvp;"), "c", listOf("Ljava/util/EnumMap;"), "Lmvp;")
-    requireClass("Lqxr;")
-    requireMethod(requireClass("Lqxo;"), "c", listOf("Lqxr;"), "V")
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified routeOptionsFull schema (Tolls/Highways/Ferries)")
+}
 
-    bridgeOverlayLogger.info("GL Map Bridge overlay: verified avoidTolls schema (fkt.wz/fkt.W/ndl/ndt/mvp/qxo)")
+private fun BytecodePatchContext.verifyNavigationCommandsSchema() {
+    val tag = "navCommands"
+    val fkt = requireClass(tag, "Lfkt;")
+    requireField(tag, fkt, "wv") // jez
+    requireField(tag, fkt, "uA") // wmr
+    requireField(tag, fkt, "Av") // hzn
+
+    val jez = requireClass(tag, "Ljez;")
+    requireMethod(tag, jez, "e", listOf("Lhzs;", "Landroid/content/Context;", "Ljew;"), "Ljava/util/concurrent/Future;")
+    requireMethod(tag, jez, "n", emptyList(), "V")
+    requireMethod(tag, jez, "o", emptyList(), "Z")
+
+    val wmr = requireClass(tag, "Lwmr;")
+    requireMethod(tag, wmr, "c", listOf("Lncl;"), "Lcom/google/common/util/concurrent/ListenableFuture;")
+    requireField(tag, requireClass(tag, "Likq;"), "e", "Lncl;")
+    requireMethod(tag, wmr, "f", listOf("Ljava/lang/String;"), "Lcom/google/common/util/concurrent/ListenableFuture;")
+
+    requireMethod(tag, requireClass(tag, "Lhzn;"), "a", emptyList(), "Lhza;")
+    requireMethod(
+        tag, requireClass(tag, "Lhza;"), "a",
+        listOf("Ljava/util/List;", "Lhzx;", "Lj\$/time/Duration;", "Laodp;"), "Ljava/lang/Object;",
+    )
+    val hzo = requireClass(tag, "Lhzo;")
+    requireMethod(tag, hzo, "a", emptyList(), "Lhzx;")
+    requireMethod(tag, hzo, "h", listOf("I"), "V")
+    requireMethod(tag, hzo, "i", listOf("Lajbs;"), "V")
+    requireClass(tag, "Lhzx;")
+    requireClass(tag, "Lhzs;")
+    requireClass(tag, "Lajbs;")
+    requireClass(tag, "Laodp;")
+    requireField(tag, requireClass(tag, "Laosg;"), "b", "Laodt;")
+
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified navigation commands schema (hzn/jez/wmr)")
+}
+
+private fun BytecodePatchContext.verifyVoiceGuidanceSchema() {
+    val tag = "voiceGuidance"
+    requireField(tag, requireClass(tag, "Lfkt;"), "po")
+    val xlt = requireClass(tag, "Lxlt;")
+    requireMethod(tag, xlt, "b", emptyList(), "Lxlu;")
+    requireMethod(tag, xlt, "i", listOf("Lxlu;"), "V")
+    requireClass(tag, "Lxlu;")
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified voiceGuidanceControl schema (fkt.po/xlt/xlu)")
+}
+
+private fun BytecodePatchContext.verifyNativeUiSchema() {
+    val tag = "nativeUi"
+    val ikx = requireClass(tag, "Likx;")
+    requireField(tag, ikx, "D", "Lmgx;")
+    requireField(tag, ikx, "G", "Lilh;")
+    requireField(tag, ikx, "z", "Lith;")
+
+    requireMethod(tag, requireClass(tag, "Lmgx;"), "a", emptyList(), "Lmht;")
+    requireMethod(tag, requireClass(tag, "Lgan;"), "m", emptyList(), "Lpgd;")
+
+    requireField(tag, requireClass(tag, "Lkfv;"), "o", "Lkah;")
+    requireField(tag, requireClass(tag, "Lkdo;"), "l", "Likq;")
+    requireMethod(tag, requireClass(tag, "Lkah;"), "k", listOf("I"), "V")
+
+    val jgo = requireClass(tag, "Ljgo;")
+    requireField(tag, jgo, "o", "Ljmh;")
+    requireMethod(tag, jgo, "B", listOf("Ljkr;", "I"), "V")
+    requireField(tag, requireClass(tag, "Ljmh;"), "s", "Ljmg;")
+    requireField(tag, requireClass(tag, "Ljmg;"), "w", "Labpy;")
+
+    requireMethod(tag, requireClass(tag, "Lotr;"), "a", emptyList(), "Lotq;")
+    requireMethod(tag, requireClass(tag, "Lilh;"), "a", listOf("Lotr;", "Ljwm;", "Z", "Z"), "V")
+    requireMethod(tag, requireClass(tag, "Lisj;"), "a", listOf("Lotr;", "Ljwm;", "Z", "Z"), "V")
+
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified native UI schema (mgx/kfv/kdo/jgo/ilh/isj/otr)")
+}
+
+private fun BytecodePatchContext.verifyMapCameraSchema() {
+    val tag = "mapCamera"
+    val gan = requireClass(tag, "Lgan;")
+    requireMethod(tag, gan, "e", emptyList(), "V")
+    requireField(tag, gan, "f", "Lpgd;")
+    requireField(tag, gan, "g", "Lpgd;")
+
+    requireField(tag, requireClass(tag, "Likx;"), "k", "Lijb;")
+    requireField(tag, requireClass(tag, "Liif;"), "b", "Lija;")
+    val ija = requireClass(tag, "Lija;")
+    requireMethod(tag, ija, "a", emptyList(), "F")
+    requireMethod(tag, ija, "c", listOf("F"), "V")
+    requireMethod(tag, ija, "d", listOf("F"), "V")
+    requireClass(tag, "Liqx;")
+
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified mapCameraControl schema (gan/iif/ija/iqx)")
 }

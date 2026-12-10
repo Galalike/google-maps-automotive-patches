@@ -23,23 +23,30 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * GL Launcher Binder v1 endpoint.
- * - routeSync: enabled, fed by CarNavUiState (jdb) constructor hook.
- * - searchNearby: enabled, executed via standalone Path A qgc engine from Dagger singleton fkt.
- * - avoidTolls: enabled, persisted via ndt.c(Map) and recalculated via qxo.c(mvp.c(EnumMap)) on Main Thread.
- * - searchAlongRoute / addWaypoint: disabled until Phase 2 hooks are added.
+ * GL Launcher Binder v1 + v2 endpoint (Full Two-Way Bridge for Google Maps Automotive).
+ *
+ * Backward-compatible with v1 clients (transaction codes 1..5 / callback 1..2 frozen):
+ * - v1: routeSync, searchNearby (Path A qgc), avoidTolls (ndt+qxo)
+ * - v2: Live Nav Telemetry + EV Arrival SOC/Chargers (AC-1), True Search Along Active Blue Route
+ *       with Detour Filter (AC-2), Place Details Card (with phone/hours/EV ports), Visible Native
+ *       Search List (1..N + listEpoch), 10 Native Commands, Capability Negotiation & Circuit Breaker.
  */
 public final class GlMapBridgeService extends Service {
-    private static final int VERSION = 1;
+    private static final int VERSION_V1 = 1;
+    static final int SERVER_MAX_VERSION = 2;
     private static final String LAUNCHER_PACKAGE = "com.gl.launcher";
     // Verified against the GL Launcher v1.2.3.2 release APK. Development signers are excluded.
     private static final String LAUNCHER_SHA256 =
@@ -51,13 +58,24 @@ public final class GlMapBridgeService extends Service {
 
     private static final Object STATE_LOCK = new Object();
     private static final AtomicLong SEQUENCE_GEN = new AtomicLong(0L);
+    private static final AtomicReference<NavUpdate> PENDING_NAV_UPDATE = new AtomicReference<>();
+    private static final AtomicBoolean NAV_UPDATE_SCHEDULED = new AtomicBoolean();
     private static volatile DestinationSnapshot currentDestination;
+    private static volatile Application appRef;
+    private static volatile String cachedMapsVersionName = "unknown";
+    private static boolean capabilitiesInitialized;
     private static Session activeSession;
     private static ActiveSearch activeSearch;
+
+    private static final BridgeCapabilityRegistry CAPABILITY_REGISTRY = new BridgeCapabilityRegistry();
+    private static final BridgeStateStore STATE_STORE = new BridgeStateStore();
 
     private static volatile MapsSearchEngine.Backend searchBackend = new MapsSearchEngine.ReflectionBackend();
     private static volatile MapsRouteOptionsController.Backend routeOptionsBackend =
             new MapsRouteOptionsController.ReflectionBackend();
+    private static volatile MapsRuntimeBridge runtimeBridge =
+            new MapsRuntimeBridge(CAPABILITY_REGISTRY, STATE_STORE, routeOptionsBackend, searchBackend);
+    private static volatile CommandRouter.CommandBackend commandBackend = runtimeBridge;
     private static volatile long searchTimeoutMs = 12_000L;
 
     private static final ExecutorService DISPATCH_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -72,8 +90,22 @@ public final class GlMapBridgeService extends Service {
         return t;
     });
 
-    // Cached reflection handles for CarNavUiState (jdb), RouteDescription (nbm), WaypointInfo (ikq), LatLng (uhg).
-    // Verified at patch time by GlMapBridgeOverlayPatch against 26.10.120003.E.
+    private static final ExecutorService TELEMETRY_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "GlMapBridgeTelemetry");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final ExecutorService COMMAND_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "GlMapBridgeCommand");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final CommandRouter COMMAND_ROUTER =
+            new CommandRouter(CAPABILITY_REGISTRY, STATE_STORE, COMMAND_EXECUTOR);
+
+    // Cached reflection handles for v1 CarNavUiState (jdb) fast-path
     private static volatile Field jdbDestinationsField;
     private static volatile Field jdbNavStateField;
     private static volatile Field jdbRouteDescField;
@@ -85,6 +117,22 @@ public final class GlMapBridgeService extends Service {
     private static volatile Method ikqLatLngMethod;
     private static volatile Field uhgLatField;
     private static volatile Field uhgLonField;
+
+    static {
+        CAPABILITY_REGISTRY.setChangeListener((cap, newMode, reasonCode) -> {
+            try {
+                Bundle payload = new Bundle();
+                payload.putInt("schemaVersion", BridgeStateStore.SCHEMA_VERSION);
+                payload.putLong("updatedAtMs", System.currentTimeMillis());
+                payload.putBundle("capabilities", CAPABILITY_REGISTRY.toCapabilitiesBundle());
+                payload.putBundle("capabilityModes", CAPABILITY_REGISTRY.toCapabilityModesBundle());
+                payload.putString("changedCapability", cap);
+                payload.putString("reasonCode", reasonCode != null ? reasonCode : "");
+                emitBridgeEvent(BridgeStateStore.TOPIC_CAPABILITIES, payload);
+            } catch (Throwable ignored) {
+            }
+        });
+    }
 
     static final class PlacePoint {
         final String name;
@@ -161,14 +209,29 @@ public final class GlMapBridgeService extends Service {
     static final class Session implements IBinder.DeathRecipient {
         final int uid;
         final String nonce;
+        final int protocolVersion;
         final IGlMapBridgeCallback callback;
         final IBinder binder;
+        volatile Set<String> subscribedTopics;
 
         Session(int uid, String nonce, IGlMapBridgeCallback callback) {
+            this(uid, nonce, VERSION_V1, callback);
+        }
+
+        Session(int uid, String nonce, int protocolVersion, IGlMapBridgeCallback callback) {
             this.uid = uid;
             this.nonce = nonce;
+            this.protocolVersion = protocolVersion;
             this.callback = callback;
             this.binder = callback != null ? callback.asBinder() : null;
+            this.subscribedTopics = defaultTopicsSet();
+        }
+
+        boolean isSubscribedTo(String topic) {
+            if (protocolVersion < 2) return false;
+            if (BridgeStateStore.TOPIC_CAPABILITIES.equals(topic)) return true;
+            Set<String> set = subscribedTopics;
+            return set == null || set.isEmpty() || set.contains(topic);
         }
 
         @Override
@@ -184,6 +247,12 @@ public final class GlMapBridgeService extends Service {
         }
     }
 
+    private static Set<String> defaultTopicsSet() {
+        Set<String> s = new HashSet<>(Arrays.asList(BridgeStateStore.ALL_STATE_TOPICS));
+        s.add(BridgeStateStore.TOPIC_CAPABILITIES);
+        return Collections.unmodifiableSet(s);
+    }
+
     /**
      * Hook target invoked at the end of CarNavUiState (jdb) constructor.
      * Never throws so it cannot disrupt Google Maps navigation.
@@ -191,29 +260,30 @@ public final class GlMapBridgeService extends Service {
     public static void onCarNavUiState(Object carNavUiState) {
         if (carNavUiState == null) return;
         try {
+            MapsRuntimeBridge.setLastCarNavUiState(carNavUiState);
+
             Class<?> jdbClass = carNavUiState.getClass();
             Field navStateField = jdbNavStateField;
             if (navStateField == null) {
-                navStateField = resolveField(jdbClass, "c");
+                navStateField = resolveField(jdbClass, BridgeSymbols.get("jdb.navState", "c"));
                 jdbNavStateField = navStateField;
             }
             Object navState = navStateField.get(carNavUiState);
             if (navState == null) {
-                // Intermediate CarNavUiState before navigationState is computed; ignore.
                 return;
             }
             String navStateName = navState.toString();
 
             Field reroutingField = jdbIsReroutingField;
             if (reroutingField == null) {
-                reroutingField = resolveField(jdbClass, "l");
+                reroutingField = resolveField(jdbClass, BridgeSymbols.get("jdb.isRerouting", "l"));
                 jdbIsReroutingField = reroutingField;
             }
             boolean isRerouting = reroutingField.getBoolean(carNavUiState);
 
             Field routeDescField = jdbRouteDescField;
             if (routeDescField == null) {
-                routeDescField = resolveField(jdbClass, "e");
+                routeDescField = resolveField(jdbClass, BridgeSymbols.get("jdb.routeDesc", "e"));
                 jdbRouteDescField = routeDescField;
             }
             Object routeDesc = routeDescField.get(carNavUiState);
@@ -221,16 +291,75 @@ public final class GlMapBridgeService extends Service {
 
             Field destsField = jdbDestinationsField;
             if (destsField == null) {
-                destsField = resolveField(jdbClass, "b");
+                destsField = resolveField(jdbClass, BridgeSymbols.get("jdb.destinations", "b"));
                 jdbDestinationsField = destsField;
             }
             Object rawList = destsField.get(carNavUiState);
             List<PlacePoint> places = extractPlaces(rawList);
 
-            publishNavigationState(navStateName, routeId, isRerouting, places);
+            if (CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_ROUTE_SYNC)) {
+                publishNavigationState(navStateName, routeId, isRerouting, places);
+            }
+
+            synchronized (STATE_LOCK) {
+                if (activeSession == null || activeSession.protocolVersion < 2) return;
+            }
+            if (appRef != null && CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_NAV_TELEMETRY)) {
+                PENDING_NAV_UPDATE.set(new NavUpdate(carNavUiState, System.currentTimeMillis()));
+                scheduleTelemetry();
+            }
         } catch (Throwable t) {
-            // Never propagate hook errors into Maps; report non-fatal with rate-limit.
-            GlMapsCrashReporter.reportNonFatal("routeSync", t);
+            CAPABILITY_REGISTRY.recordFailure(BridgeCapabilityRegistry.CAP_ROUTE_SYNC, t);
+        }
+    }
+
+    private static final class NavUpdate {
+        final Object state;
+        final long timestampMs;
+
+        NavUpdate(Object state, long timestampMs) {
+            this.state = state;
+            this.timestampMs = timestampMs;
+        }
+    }
+
+    private static void scheduleTelemetry() {
+        if (!NAV_UPDATE_SCHEDULED.compareAndSet(false, true)) return;
+        TELEMETRY_EXECUTOR.execute(() -> {
+            try {
+                NavUpdate pending = PENDING_NAV_UPDATE.getAndSet(null);
+                if (pending == null || !CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_NAV_TELEMETRY)) return;
+                Application app = appRef;
+                BridgeStateStore.NavSnapshot snapshot = runtimeBridge.readNavSnapshot(app, pending.state, pending.timestampMs);
+                if (snapshot == null) return;
+                BridgeStateStore.NavUpdateDecision decision = STATE_STORE.updateNav(snapshot);
+                if (decision.shouldEmit) {
+                    emitBridgeEvent(BridgeStateStore.TOPIC_NAV, decision.snapshot.toBundle(decision.includePolyline));
+                    BridgeStateStore.EvSnapshot ev =
+                            runtimeBridge.readEvSnapshot(app, pending.state, snapshot, pending.timestampMs);
+                    if (ev != null && STATE_STORE.updateEv(ev)) {
+                        emitBridgeEvent(BridgeStateStore.TOPIC_EV, ev.toBundle());
+                    }
+                }
+            } catch (Throwable t) {
+                CAPABILITY_REGISTRY.recordFailure(BridgeCapabilityRegistry.CAP_NAV_TELEMETRY, t);
+            } finally {
+                NAV_UPDATE_SCHEDULED.set(false);
+                if (PENDING_NAV_UPDATE.get() != null) scheduleTelemetry();
+            }
+        });
+    }
+
+    /**
+     * Hook target invoked at the end of Maps Activity root controller ({@code frw}) constructor.
+     * Captures a {@link java.lang.ref.WeakReference} without leaking Activity instances.
+     * Never throws.
+     */
+    public static void onActivityControllerCreated(Object frw) {
+        try {
+            MapsRuntimeBridge.onActivityControllerCreated(frw);
+        } catch (Throwable t) {
+            GlMapsCrashReporter.reportNonFatal("activityHook", t);
         }
     }
 
@@ -274,7 +403,6 @@ public final class GlMapBridgeService extends Service {
                 if (destinations == null || destinations.isEmpty()) {
                     return null;
                 }
-                // CarNavUiState.currentDestinations lists [stop1, ..., finalDestination] in route order.
                 PlacePoint finalDest = destinations.get(destinations.size() - 1);
                 if (finalDest == null || !isValidWgs84(finalDest.lat, finalDest.lon)) {
                     return null;
@@ -328,8 +456,83 @@ public final class GlMapBridgeService extends Service {
         return emitted;
     }
 
+    static void emitBridgeEvent(final String topic, final Bundle payload) {
+        if (topic == null || payload == null) return;
+        final Session targetSession;
+        synchronized (STATE_LOCK) {
+            targetSession = activeSession;
+        }
+        if (targetSession == null || targetSession.callback == null || !targetSession.isSubscribedTo(topic)) {
+            return;
+        }
+        final long seq = SEQUENCE_GEN.incrementAndGet();
+        DISPATCH_EXECUTOR.execute(() -> {
+            try {
+                targetSession.callback.onBridgeEvent(
+                        targetSession.protocolVersion,
+                        targetSession.nonce,
+                        PROCESS_EPOCH,
+                        seq,
+                        topic,
+                        payload
+                );
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    private static void emitCommandState(CommandRouter.CommandOutcome outcome) {
+        if (!CommandRouter.STATUS_OK.equals(outcome.status) || outcome.resultBundle == null) return;
+        switch (outcome.command) {
+            case CommandRouter.CMD_SET_ROUTE_OPTIONS:
+                emitBridgeEvent(BridgeStateStore.TOPIC_ROUTE_OPTIONS, outcome.resultBundle);
+                break;
+            case CommandRouter.CMD_SET_VOICE_GUIDANCE:
+                emitBridgeEvent(BridgeStateStore.TOPIC_VOICE, outcome.resultBundle);
+                break;
+            case CommandRouter.CMD_MAP_CAMERA:
+                emitBridgeEvent(BridgeStateStore.TOPIC_CAMERA, outcome.resultBundle);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private static void dispatchCommandResultAsync(
+            final Session session,
+            final CommandRouter.CommandOutcome outcome
+    ) {
+        if (session == null || session.callback == null || session.protocolVersion < 2 || outcome == null) {
+            return;
+        }
+        DISPATCH_EXECUTOR.execute(() -> {
+            try {
+                session.callback.onCommandResult(
+                        session.protocolVersion,
+                        session.nonce,
+                        outcome.commandId,
+                        outcome.command,
+                        outcome.status,
+                        outcome.reasonCode,
+                        outcome.resultBundle
+                );
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    // ---- Test helpers ----
+
     static DestinationSnapshot getCurrentDestinationForTest() {
         return currentDestination;
+    }
+
+    static BridgeCapabilityRegistry getCapabilityRegistryForTest() {
+        return CAPABILITY_REGISTRY;
+    }
+
+    static BridgeStateStore getStateStoreForTest() {
+        return STATE_STORE;
     }
 
     static void resetStateForTest() {
@@ -339,27 +542,49 @@ public final class GlMapBridgeService extends Service {
             activeSession = null;
             toCancel = cancelActiveSearchLocked(null);
             SEQUENCE_GEN.set(0L);
+            capabilitiesInitialized = false;
+            PENDING_NAV_UPDATE.set(null);
         }
         cancelHandleSafely(toCancel);
+        BridgeSymbols.resetForTest();
+        CAPABILITY_REGISTRY.refreshFromSymbols();
+        STATE_STORE.reset();
+        MapsRuntimeBridge.resetStaticForTest();
         searchBackend = new MapsSearchEngine.ReflectionBackend();
         routeOptionsBackend = new MapsRouteOptionsController.ReflectionBackend();
+        runtimeBridge = new MapsRuntimeBridge(CAPABILITY_REGISTRY, STATE_STORE, routeOptionsBackend, searchBackend);
+        commandBackend = runtimeBridge;
         searchTimeoutMs = 12_000L;
     }
 
     static void setSearchBackendForTest(MapsSearchEngine.Backend backend, long timeoutMs) {
         searchBackend = backend != null ? backend : new MapsSearchEngine.ReflectionBackend();
+        runtimeBridge = new MapsRuntimeBridge(CAPABILITY_REGISTRY, STATE_STORE, routeOptionsBackend, searchBackend);
+        commandBackend = runtimeBridge;
         searchTimeoutMs = timeoutMs > 0 ? timeoutMs : 12_000L;
     }
 
     static void setRouteOptionsBackendForTest(MapsRouteOptionsController.Backend backend) {
         routeOptionsBackend = backend != null ? backend : new MapsRouteOptionsController.ReflectionBackend();
+        runtimeBridge = new MapsRuntimeBridge(CAPABILITY_REGISTRY, STATE_STORE, routeOptionsBackend, searchBackend);
+        commandBackend = runtimeBridge;
+    }
+
+    static void setCommandBackendForTest(CommandRouter.CommandBackend backend) {
+        commandBackend = backend != null ? backend : runtimeBridge;
+    }
+
+    static void setActiveSessionForTest(Session session) {
+        synchronized (STATE_LOCK) {
+            activeSession = session;
+        }
     }
 
     static boolean setAvoidTollsForSession(Application app, boolean avoidTolls) {
         try {
             return routeOptionsBackend.setAvoidTolls(app, avoidTolls);
         } catch (Throwable t) {
-            GlMapsCrashReporter.reportNonFatal("setAvoidTolls", t);
+            CAPABILITY_REGISTRY.recordFailure(BridgeCapabilityRegistry.CAP_AVOID_TOLLS, t);
             return false;
         }
     }
@@ -465,7 +690,7 @@ public final class GlMapBridgeService extends Service {
                     cancelHandleSafely(handle);
                 }
             } catch (Throwable t) {
-                GlMapsCrashReporter.reportNonFatal("searchPlaces", t);
+                CAPABILITY_REGISTRY.recordFailure(BridgeCapabilityRegistry.CAP_SEARCH_NEARBY, t);
                 boolean shouldEmit = false;
                 ScheduledFuture<?> timeout = null;
                 synchronized (STATE_LOCK) {
@@ -570,7 +795,7 @@ public final class GlMapBridgeService extends Service {
         DISPATCH_EXECUTOR.execute(() -> {
             try {
                 session.callback.onSearchResult(
-                        VERSION,
+                        VERSION_V1,
                         session.nonce,
                         requestId,
                         status,
@@ -579,7 +804,6 @@ public final class GlMapBridgeService extends Service {
                         lons
                 );
             } catch (Throwable ignored) {
-                // Dead binder or client error; DeathRecipient cleans up activeSession.
             }
         });
     }
@@ -588,7 +812,7 @@ public final class GlMapBridgeService extends Service {
         DISPATCH_EXECUTOR.execute(() -> {
             try {
                 session.callback.onDestinationChanged(
-                        VERSION,
+                        VERSION_V1,
                         session.nonce,
                         PROCESS_EPOCH,
                         snap.routeId,
@@ -602,104 +826,71 @@ public final class GlMapBridgeService extends Service {
                         snap.wpLons
                 );
             } catch (Throwable ignored) {
-                // Dead binder or client error; DeathRecipient cleans up activeSession.
             }
         });
     }
 
-    private static String extractRouteId(Object routeDesc) {
-        if (routeDesc == null) return "";
-        try {
-            Field f = nbmRouteIdField;
-            if (f == null) {
-                f = resolveField(routeDesc.getClass(), "ad");
-                nbmRouteIdField = f;
-            }
-            Object val = f.get(routeDesc);
-            return val instanceof String ? ((String) val).trim() : "";
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
+    private void refreshStateOnDemand(String[] topics) {
+        Application app = getApplication();
+        long nowMs = System.currentTimeMillis();
+        Set<String> req = (topics == null || topics.length == 0)
+                ? new HashSet<>(Arrays.asList(BridgeStateStore.ALL_STATE_TOPICS))
+                : new HashSet<>(Arrays.asList(topics));
 
-    private static List<PlacePoint> extractPlaces(Object rawList) {
-        if (!(rawList instanceof List)) {
-            return Collections.emptyList();
-        }
-        List<?> items = (List<?>) rawList;
-        if (items.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<PlacePoint> out = new ArrayList<>(items.size());
-        for (Object item : items) {
-            if (item == null) continue;
-            try {
-                Class<?> ikqClass = item.getClass();
-                Method latLngMethod = ikqLatLngMethod;
-                if (latLngMethod == null) {
-                    latLngMethod = ikqClass.getMethod("j");
-                    latLngMethod.setAccessible(true);
-                    ikqLatLngMethod = latLngMethod;
+        BridgeStateStore.NavSnapshot latestNav = STATE_STORE.getLatestNav();
+        if (req.contains(BridgeStateStore.TOPIC_NAV) || req.contains(BridgeStateStore.TOPIC_EV)
+                || req.contains(BridgeStateStore.TOPIC_SEARCH_UI)) {
+            BridgeStateStore.NavSnapshot liveNav = CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_NAV_TELEMETRY)
+                    ? runtimeBridge.readNavSnapshot(app, null, nowMs) : null;
+            if (liveNav != null) {
+                BridgeStateStore.NavUpdateDecision decision = STATE_STORE.updateNav(liveNav);
+                if (decision.shouldEmit) {
+                    emitBridgeEvent(BridgeStateStore.TOPIC_NAV, decision.snapshot.toBundle(decision.includePolyline));
                 }
-                Object uhg = latLngMethod.invoke(item);
-                if (uhg == null) continue;
-
-                Class<?> uhgClass = uhg.getClass();
-                Field latF = uhgLatField;
-                Field lonF = uhgLonField;
-                if (latF == null || lonF == null) {
-                    latF = resolveField(uhgClass, "a");
-                    lonF = resolveField(uhgClass, "b");
-                    uhgLatField = latF;
-                    uhgLonField = lonF;
-                }
-                double lat = latF.getDouble(uhg);
-                double lon = lonF.getDouble(uhg);
-                if (!isValidWgs84(lat, lon)) continue;
-
-                String name = extractWaypointName(ikqClass, item);
-                out.add(new PlacePoint(name, lat, lon));
-            } catch (Throwable ignored) {
-                // Skip malformed entry safely.
+                latestNav = STATE_STORE.getLatestNav();
             }
         }
-        return out;
-    }
-
-    private static String extractWaypointName(Class<?> ikqClass, Object ikq) throws IllegalAccessException, NoSuchFieldException {
-        Field titleF = ikqTitleField;
-        Field subF = ikqSubtitleField;
-        Field queryF = ikqQueryField;
-        if (titleF == null || subF == null || queryF == null) {
-            titleF = resolveField(ikqClass, "b");
-            subF = resolveField(ikqClass, "c");
-            queryF = resolveField(ikqClass, "a");
-            ikqTitleField = titleF;
-            ikqSubtitleField = subF;
-            ikqQueryField = queryF;
+        if (req.contains(BridgeStateStore.TOPIC_EV)) {
+            BridgeStateStore.EvSnapshot liveEv = runtimeBridge.readEvSnapshot(app, null, latestNav, nowMs);
+            if (liveEv != null) {
+                if (STATE_STORE.updateEv(liveEv)) {
+                    emitBridgeEvent(BridgeStateStore.TOPIC_EV, liveEv.toBundle());
+                }
+            }
         }
-        String title = asTrimmedString(titleF.get(ikq));
-        if (!title.isEmpty()) return title;
-        String subtitle = asTrimmedString(subF.get(ikq));
-        if (!subtitle.isEmpty()) return subtitle;
-        return asTrimmedString(queryF.get(ikq));
+        if (req.contains(BridgeStateStore.TOPIC_PLACE)) {
+            BridgeStateStore.PlaceSnapshot livePlace = runtimeBridge.readPlaceDetailsSnapshot(app, nowMs);
+            if (livePlace != null && STATE_STORE.updatePlace(livePlace)) {
+                emitBridgeEvent(BridgeStateStore.TOPIC_PLACE, livePlace.toBundle());
+            }
+        }
+        if (req.contains(BridgeStateStore.TOPIC_SEARCH_UI)) {
+            BridgeStateStore.SearchUiSnapshot previous = STATE_STORE.getLatestSearchUi();
+            BridgeStateStore.SearchUiSnapshot visible = runtimeBridge.readVisibleSearchListSnapshot(latestNav, nowMs);
+            if (visible != null && visible != previous) {
+                emitBridgeEvent(BridgeStateStore.TOPIC_SEARCH_UI, visible.toBundle());
+            }
+        }
+        if (req.contains(BridgeStateStore.TOPIC_ROUTE_OPTIONS)) {
+            BridgeStateStore.RouteOptionsSnapshot liveOpts = CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_ROUTE_OPTIONS_FULL)
+                    ? routeOptionsBackend.readRouteOptions(app) : null;
+            if (liveOpts != null && STATE_STORE.updateRouteOptions(liveOpts)) {
+                emitBridgeEvent(BridgeStateStore.TOPIC_ROUTE_OPTIONS, liveOpts.toBundle());
+            }
+        }
+        if (req.contains(BridgeStateStore.TOPIC_VOICE)) {
+            BridgeStateStore.VoiceSnapshot liveVoice = runtimeBridge.readVoiceGuidance(app, nowMs);
+            if (liveVoice != null && STATE_STORE.updateVoice(liveVoice)) {
+                emitBridgeEvent(BridgeStateStore.TOPIC_VOICE, liveVoice.toBundle());
+            }
+        }
     }
 
-    private static String asTrimmedString(Object value) {
-        return value instanceof String ? ((String) value).trim() : "";
-    }
-
-    private static Field resolveField(Class<?> cls, String name) throws NoSuchFieldException {
-        Field field = cls.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    static boolean isValidWgs84(double lat, double lon) {
-        return !Double.isNaN(lat) && !Double.isInfinite(lat)
-                && !Double.isNaN(lon) && !Double.isInfinite(lon)
-                && lat >= -90.0 && lat <= 90.0
-                && lon >= -180.0 && lon <= 180.0;
+    static int negotiateProtocolVersion(int clientVersion) {
+        if (clientVersion < VERSION_V1) {
+            return -1;
+        }
+        return Math.min(clientVersion, SERVER_MAX_VERSION);
     }
 
     private final IGlMapBridgeService.Stub endpoint = new IGlMapBridgeService.Stub() {
@@ -708,11 +899,14 @@ public final class GlMapBridgeService extends Service {
                 throws RemoteException {
             int uid = verifyCaller();
             GlMapsCrashReporter.recordAction("handshake");
-            if (clientVersion != VERSION) return handshakeReply("UNSUPPORTED_VERSION", null);
+            int negotiated = negotiateProtocolVersion(clientVersion);
+            if (negotiated < VERSION_V1) {
+                return handshakeReply("UNSUPPORTED_VERSION", 0, null, null);
+            }
             if (nonce == null || nonce.isEmpty() || nonce.length() > 128 || callback == null) {
                 throw new IllegalArgumentException("Invalid bridge session");
             }
-            Session next = new Session(uid, nonce, callback);
+            Session next = new Session(uid, nonce, negotiated, callback);
             final DestinationSnapshot snapshot;
             final MapsSearchEngine.SearchHandle cancelledSearch;
             synchronized (STATE_LOCK) {
@@ -725,7 +919,15 @@ public final class GlMapBridgeService extends Service {
             if (snapshot != null) {
                 dispatchDestinationAsync(next, snapshot);
             }
-            return handshakeReply("OK", snapshot);
+            Bundle initialState = null;
+            if (negotiated >= 2) {
+                try {
+                    refreshStateOnDemand(BridgeStateStore.ALL_STATE_TOPICS);
+                    initialState = STATE_STORE.buildSnapshotBundle(BridgeStateStore.ALL_STATE_TOPICS);
+                } catch (Throwable ignored) {
+                }
+            }
+            return handshakeReply("OK", negotiated, snapshot, initialState);
         }
 
         @Override
@@ -772,18 +974,122 @@ public final class GlMapBridgeService extends Service {
             synchronized (STATE_LOCK) {
                 requireSessionLocked(uid, nonce);
             }
-            return setAvoidTollsForSession(getApplication(), avoidTolls);
+            return CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_AVOID_TOLLS)
+                    && setAvoidTollsForSession(getApplication(), avoidTolls);
+        }
+
+        // ---- v2 methods (transaction codes 6..9) ----
+
+        @Override
+        public Bundle getStateSnapshot(String nonce, String[] topics) {
+            int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("getStateSnapshot");
+            synchronized (STATE_LOCK) {
+                requireSessionLocked(uid, nonce);
+            }
+            try {
+                refreshStateOnDemand(topics);
+            } catch (Throwable t) {
+                GlMapsCrashReporter.reportNonFatal("getStateSnapshot", t);
+            }
+            return STATE_STORE.buildSnapshotBundle(topics);
+        }
+
+        @Override
+        public Bundle executeCommand(
+                int protocolVersion,
+                String nonce,
+                long commandId,
+                String command,
+                Bundle args
+        ) {
+            int uid = verifyCaller();
+            final Session session;
+            synchronized (STATE_LOCK) {
+                session = requireSessionLocked(uid, nonce);
+            }
+            if (session.protocolVersion < 2 || protocolVersion != session.protocolVersion) {
+                return new CommandRouter.CommandOutcome(
+                        commandId, command, CommandRouter.STATUS_INVALID_ARGS, "REQUIRES_PROTOCOL_V2", null
+                ).toAckBundle();
+            }
+            try {
+                CommandRouter.CommandOutcome ack = COMMAND_ROUTER.dispatch(
+                        getApplication(),
+                        commandId,
+                        command,
+                        CommandRouter.wrapBundle(args),
+                        commandBackend,
+                        outcome -> dispatchCommandResultAsync(session, outcome)
+                );
+                emitCommandState(ack);
+                return ack.toAckBundle();
+            } catch (Throwable t) {
+                GlMapsCrashReporter.reportNonFatal("executeCommand", t);
+                return new CommandRouter.CommandOutcome(
+                        commandId, command, CommandRouter.STATUS_EXECUTION_FAILED, "DISPATCH_FAILED", null
+                ).toAckBundle();
+            }
+        }
+
+        @Override
+        public void setEventSubscriptions(String nonce, String[] topics, int telemetryIntervalMs) {
+            int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("setEventSubscriptions");
+            Session session;
+            synchronized (STATE_LOCK) {
+                session = requireSessionLocked(uid, nonce);
+            }
+            if (topics == null || topics.length == 0) {
+                session.subscribedTopics = defaultTopicsSet();
+            } else {
+                Set<String> next = new HashSet<>();
+                for (String t : topics) {
+                    if (t != null && !t.trim().isEmpty()) {
+                        next.add(t.trim());
+                    }
+                }
+                next.add(BridgeStateStore.TOPIC_CAPABILITIES);
+                session.subscribedTopics = Collections.unmodifiableSet(next);
+            }
+            STATE_STORE.setTelemetryIntervalMs(telemetryIntervalMs);
+        }
+
+        @Override
+        public Bundle getDiagnostics(String nonce) {
+            int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("getDiagnostics");
+            synchronized (STATE_LOCK) {
+                requireSessionLocked(uid, nonce);
+            }
+            Bundle diag = CAPABILITY_REGISTRY.toDiagnosticsBundle();
+            diag.putBoolean("activityReady", commandBackend.isActivityReady());
+            diag.putInt("serverMaxVersion", SERVER_MAX_VERSION);
+            diag.putString("mapsVersionName", cachedMapsVersionName);
+            diag.putLong("sessionEpoch", PROCESS_EPOCH);
+            diag.putInt("telemetryIntervalMs", STATE_STORE.getTelemetryIntervalMs());
+            return diag;
         }
     };
 
     @Override
     public void onCreate() {
         super.onCreate();
+        appRef = getApplication();
+        synchronized (STATE_LOCK) {
+            if (!capabilitiesInitialized) {
+                BridgeSymbols.load(this);
+                CAPABILITY_REGISTRY.refreshFromSymbols();
+                capabilitiesInitialized = true;
+            }
+        }
         GlMapsCrashReporter.install(this);
+        cachedMapsVersionName = resolveMapsVersionName();
     }
 
     @Override
     public IBinder onBind(Intent intent) {
+        appRef = getApplication();
         return endpoint;
     }
 
@@ -795,6 +1101,17 @@ public final class GlMapBridgeService extends Service {
         }
         cancelHandleSafely(cancelledSearch);
         super.onDestroy();
+    }
+
+    private String resolveMapsVersionName() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info != null && info.versionName != null && !info.versionName.trim().isEmpty()) {
+                return info.versionName.trim();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
     }
 
     private static Session requireSessionLocked(int uid, String nonce) {
@@ -854,19 +1171,122 @@ public final class GlMapBridgeService extends Service {
         return bytes;
     }
 
-    static Bundle handshakeReply(String status, DestinationSnapshot snapshot) {
-        Bundle capabilities = new Bundle();
-        capabilities.putBoolean("searchAlongRoute", false);
-        capabilities.putBoolean("searchNearby", true);
-        capabilities.putBoolean("addWaypoint", false);
-        capabilities.putBoolean("avoidTolls", true);
-        capabilities.putBoolean("routeSync", true);
+    private static String extractRouteId(Object routeDesc) {
+        if (routeDesc == null) return "";
+        try {
+            Field f = nbmRouteIdField;
+            if (f == null) {
+                f = resolveField(routeDesc.getClass(), "ad");
+                nbmRouteIdField = f;
+            }
+            Object val = f.get(routeDesc);
+            return val instanceof String ? ((String) val).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
 
+    private static List<PlacePoint> extractPlaces(Object rawList) {
+        if (!(rawList instanceof List)) {
+            return Collections.emptyList();
+        }
+        List<?> items = (List<?>) rawList;
+        if (items.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<PlacePoint> out = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (item == null) continue;
+            try {
+                Class<?> ikqClass = item.getClass();
+                Method latLngMethod = ikqLatLngMethod;
+                if (latLngMethod == null) {
+                    latLngMethod = ikqClass.getMethod("j");
+                    latLngMethod.setAccessible(true);
+                    ikqLatLngMethod = latLngMethod;
+                }
+                Object uhg = latLngMethod.invoke(item);
+                if (uhg == null) continue;
+
+                Class<?> uhgClass = uhg.getClass();
+                Field latF = uhgLatField;
+                Field lonF = uhgLonField;
+                if (latF == null || lonF == null) {
+                    latF = resolveField(uhgClass, "a");
+                    lonF = resolveField(uhgClass, "b");
+                    uhgLatField = latF;
+                    uhgLonField = lonF;
+                }
+                double lat = latF.getDouble(uhg);
+                double lon = lonF.getDouble(uhg);
+                if (!isValidWgs84(lat, lon)) continue;
+
+                String name = extractWaypointName(ikqClass, item);
+                out.add(new PlacePoint(name, lat, lon));
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static String extractWaypointName(Class<?> ikqClass, Object ikq) throws IllegalAccessException, NoSuchFieldException {
+        Field titleF = ikqTitleField;
+        Field subF = ikqSubtitleField;
+        Field queryF = ikqQueryField;
+        if (titleF == null || subF == null || queryF == null) {
+            titleF = resolveField(ikqClass, "b");
+            subF = resolveField(ikqClass, "c");
+            queryF = resolveField(ikqClass, "a");
+            ikqTitleField = titleF;
+            ikqSubtitleField = subF;
+            ikqQueryField = queryF;
+        }
+        String title = asTrimmedString(titleF.get(ikq));
+        if (!title.isEmpty()) return title;
+        String subtitle = asTrimmedString(subF.get(ikq));
+        if (!subtitle.isEmpty()) return subtitle;
+        return asTrimmedString(queryF.get(ikq));
+    }
+
+    private static String asTrimmedString(Object value) {
+        return value instanceof String ? ((String) value).trim() : "";
+    }
+
+    private static Field resolveField(Class<?> cls, String name) throws NoSuchFieldException {
+        Field field = cls.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    static boolean isValidWgs84(double lat, double lon) {
+        return !Double.isNaN(lat) && !Double.isInfinite(lat)
+                && !Double.isNaN(lon) && !Double.isInfinite(lon)
+                && lat >= -90.0 && lat <= 90.0
+                && lon >= -180.0 && lon <= 180.0;
+    }
+
+    static Bundle handshakeReply(
+            String status,
+            int negotiatedProtocolVersion,
+            DestinationSnapshot snapshot,
+            Bundle initialState
+    ) {
         Bundle result = new Bundle();
-        result.putInt("version", VERSION);
+        result.putInt("version", VERSION_V1);
+        result.putInt("protocolVersion", negotiatedProtocolVersion);
+        result.putInt("serverMaxVersion", SERVER_MAX_VERSION);
         result.putString("status", status);
         result.putLong("sessionEpoch", PROCESS_EPOCH);
+        result.putString("mapsVersionName", cachedMapsVersionName);
+        result.putInt("bridgeSchemaRevision", BridgeSymbols.BRIDGE_SCHEMA_REVISION);
+        Bundle capabilities = CAPABILITY_REGISTRY.toCapabilitiesBundle();
+        if (negotiatedProtocolVersion < 2) {
+            // The original transaction set cannot invoke either of these operations.
+            capabilities.putBoolean(BridgeCapabilityRegistry.CAP_SEARCH_ALONG_ROUTE, false);
+            capabilities.putBoolean(BridgeCapabilityRegistry.CAP_ADD_WAYPOINT, false);
+        }
         result.putBundle("capabilities", capabilities);
+        result.putBundle("capabilityModes", CAPABILITY_REGISTRY.toCapabilityModesBundle());
         if (snapshot != null && "OK".equals(status)) {
             Bundle dest = new Bundle();
             dest.putString("routeId", snapshot.routeId);
@@ -880,11 +1300,14 @@ public final class GlMapBridgeService extends Service {
             dest.putDoubleArray("wpLons", snapshot.wpLons);
             result.putBundle("currentDestination", dest);
         }
+        if (initialState != null && "OK".equals(status)) {
+            result.putBundle("initialState", initialState);
+        }
         return result;
     }
 
     static String validateSearchRequest(int version, long requestId, String query, int limit) {
-        if (version != VERSION || requestId <= 0 || limit < 1 || limit > 5 ||
+        if (version != VERSION_V1 || requestId <= 0 || limit < 1 || limit > 5 ||
                 query == null || query.length() > 160 || query.trim().isEmpty()) {
             return "INVALID_REQUEST";
         }

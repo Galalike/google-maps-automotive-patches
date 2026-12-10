@@ -1,0 +1,2041 @@
+package app.morphe.extension.mapsautomotive.bridge;
+
+import android.app.Application;
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.telephony.PhoneNumberUtils;
+import android.util.Log;
+
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Unified Tier 1 (Dagger App Singletons via {@code fkt}) + Tier 2 (Activity Root {@code frw})
+ * runtime bridge for Google Maps Automotive 26.10.120003.E.
+ *
+ * Every reflection call is wrapped safely so errors never propagate into Google Maps.
+ * Main-thread UI operations use {@link Handler} with a strict {@value #MAIN_THREAD_TIMEOUT_MS} ms timeout.
+ */
+final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
+    private static final String TAG = "GlMapBridgeRuntime";
+    private static final long MAIN_THREAD_TIMEOUT_MS = 2_000L;
+    private static final long DIRECTIONS_TIMEOUT_MS = 6_000L;
+
+    private static volatile WeakReference<Object> activeFrwRef = new WeakReference<>(null);
+    private static volatile Object cachedFkt;
+    private static volatile Object lastCarNavUiState;
+
+    private final BridgeCapabilityRegistry capabilities;
+    private final BridgeStateStore stateStore;
+    private final MapsRouteOptionsController.Backend routeOptionsBackend;
+    private final MapsSearchEngine.Backend searchBackend;
+
+    MapsRuntimeBridge(
+            BridgeCapabilityRegistry capabilities,
+            BridgeStateStore stateStore,
+            MapsRouteOptionsController.Backend routeOptionsBackend,
+            MapsSearchEngine.Backend searchBackend
+    ) {
+        this.capabilities = capabilities;
+        this.stateStore = stateStore;
+        this.routeOptionsBackend = routeOptionsBackend;
+        this.searchBackend = searchBackend;
+    }
+
+    static void onActivityControllerCreated(Object frw) {
+        if (frw != null) {
+            activeFrwRef = new WeakReference<>(frw);
+        }
+    }
+
+    static void setLastCarNavUiState(Object jdb) {
+        lastCarNavUiState = jdb;
+    }
+
+    static Object getLastCarNavUiState() {
+        return lastCarNavUiState;
+    }
+
+    static void resetStaticForTest() {
+        activeFrwRef = new WeakReference<>(null);
+        cachedFkt = null;
+        lastCarNavUiState = null;
+    }
+
+    @Override
+    public boolean isActivityReady() {
+        return activeFrwRef.get() != null;
+    }
+
+    // =========================================================================
+    // Tier 1 Readers: Nav Telemetry (AC-1), EV Telemetry, Route Options, Voice
+    // =========================================================================
+
+    Object getLiveCarNavUiState(Application app) {
+        try {
+            Object fkt = getFkt(app);
+            if (fkt != null) {
+                Object jdk = getSingleton(app, fkt, BridgeSymbols.get("fkt.jdk", "tu"));
+                if (jdk != null) {
+                    Object stateFlow = resolveField(jdk.getClass(), "e").get(jdk);
+                    if (stateFlow != null) {
+                        Object current = resolveMethod(stateFlow.getClass(), "d").invoke(stateFlow);
+                        if (current != null) return current;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return lastCarNavUiState;
+    }
+
+    BridgeStateStore.NavSnapshot readNavSnapshot(Application app, Object jdbOrNull, long nowMs) {
+        Object jdb = jdbOrNull != null ? jdbOrNull : getLiveCarNavUiState(app);
+        if (jdb == null) {
+            return null;
+        }
+        try {
+            Class<?> jdbClass = jdb.getClass();
+            Object navStateObj = resolveField(jdbClass, BridgeSymbols.get("jdb.navState", "c")).get(jdb);
+            if (navStateObj == null) {
+                return null;
+            }
+            String rawState = navStateObj.toString();
+            boolean isRerouting = resolveField(jdbClass, BridgeSymbols.get("jdb.isRerouting", "l")).getBoolean(jdb);
+
+            String status = mapNavStatus(rawState, isRerouting);
+            Object routeDesc = resolveField(jdbClass, BridgeSymbols.get("jdb.routeDesc", "e")).get(jdb);
+            String routeId = extractRouteId(routeDesc);
+
+            Object rawDests = resolveField(jdbClass, BridgeSymbols.get("jdb.destinations", "b")).get(jdb);
+            List<WaypointDetail> places = extractWaypointDetails(rawDests);
+
+            String destName = "";
+            String destAlias = "";
+            double destLat = 0.0;
+            double destLon = 0.0;
+            String[] wpNames = new String[0];
+            double[] wpLats = new double[0];
+            double[] wpLons = new double[0];
+
+            if (!places.isEmpty() && ("ACTIVE".equals(status) || "REROUTING".equals(status) || "APPROACHING".equals(status))) {
+                WaypointDetail finalDest = places.get(places.size() - 1);
+                destName = finalDest.name;
+                destAlias = BridgeStateStore.inferDestAlias(finalDest.name, finalDest.query);
+                destLat = finalDest.lat;
+                destLon = finalDest.lon;
+                int wpCount = Math.max(0, places.size() - 1);
+                wpNames = new String[wpCount];
+                wpLats = new double[wpCount];
+                wpLons = new double[wpCount];
+                for (int i = 0; i < wpCount; i++) {
+                    WaypointDetail wp = places.get(i);
+                    wpNames[i] = wp.name;
+                    wpLats[i] = wp.lat;
+                    wpLons[i] = wp.lon;
+                }
+            }
+
+            int remainingDistM = readIntegerField(jdb, BridgeSymbols.get("jdb.metersRemaining", "f"), -1);
+            int remainingDurSec = readDurationSecondsField(jdb, BridgeSymbols.get("jdb.etaDuration", "h"), -1);
+            int remainingToNextM = readIntegerField(jdb, BridgeSymbols.get("jdb.metersToNextStop", "i"), -1);
+            int remainingToNextSec = readDurationSecondsField(jdb, BridgeSymbols.get("jdb.durationToNextStop", "k"), -1);
+
+            Object wjl = resolveOptionalFieldValue(jdb, BridgeSymbols.get("jdb.guiderState", "d"));
+            Object wvn = resolveOptionalFieldValue(jdb, BridgeSymbols.get("jdb.navSession", "m"));
+            if (wjl == null && wvn != null) {
+                wjl = invokeNoArgSafely(wvn, "d");
+            }
+
+            String currentRoad = "";
+            String maneuverType = "UNKNOWN";
+            String maneuverText = "";
+            String nextRoad = "";
+            int distToManeuverM = -1;
+            List<PolylineUtils.LatLon> polyPoints = Collections.emptyList();
+            String polyEncoded = "";
+
+            if (wjl != null) {
+                if (remainingDistM < 0) {
+                    remainingDistM = readIntField(wjl, "l", -1);
+                }
+                if (remainingToNextM < 0) {
+                    remainingToNextM = readIntField(wjl, "m", -1);
+                }
+                if (remainingDurSec < 0) {
+                    Object nar = resolveOptionalFieldValue(wjl, "n");
+                    if (nar != null) {
+                        remainingDurSec = readDurationSeconds(invokeNoArgSafely(nar, "a"), -1);
+                    }
+                }
+                if (remainingToNextSec < 0) {
+                    Object narNext = resolveOptionalFieldValue(wjl, "o");
+                    if (narNext != null) {
+                        remainingToNextSec = readDurationSeconds(invokeNoArgSafely(narNext, "a"), -1);
+                    }
+                }
+
+                Object roadObj = invokeNoArgSafely(wjl, "i");
+                if (roadObj instanceof String) {
+                    currentRoad = ((String) roadObj).trim();
+                }
+
+                distToManeuverM = readIntField(wjl, "h", -1);
+                Object nby = resolveOptionalFieldValue(wjl, "c");
+                if (nby != null) {
+                    Object manEnum = resolveOptionalFieldValue(nby, "c");
+                    if (manEnum != null) {
+                        maneuverType = manEnum.toString();
+                    }
+                    Object spokenObj = resolveOptionalFieldValue(nby, "o");
+                    Object spannedObj = resolveOptionalFieldValue(nby, "n");
+                    if (spokenObj instanceof String && !((String) spokenObj).trim().isEmpty()) {
+                        maneuverText = ((String) spokenObj).trim();
+                    } else if (spannedObj != null) {
+                        maneuverText = spannedObj.toString().trim();
+                    }
+                    Object nextRoadObj = resolveOptionalFieldValue(nby, "h");
+                    if (nextRoadObj instanceof String) {
+                        nextRoad = ((String) nextRoadObj).trim();
+                    }
+                }
+
+                if (capabilities.isEnabled(BridgeCapabilityRegistry.CAP_ROUTE_POLYLINE_READ)) {
+                    polyPoints = extractRemainingPolyline(wjl);
+                    if (!polyPoints.isEmpty()) {
+                        polyEncoded = PolylineUtils.encodePolyline(polyPoints, PolylineUtils.MAX_ENCODED_POINTS);
+                    }
+                }
+            }
+
+            // Current vehicle position & road fallback from wvn.a (oca) or nza.c()
+            double currentLat = Double.NaN;
+            double currentLon = Double.NaN;
+            float currentBearing = -1f;
+            Object oca = wvn != null ? resolveOptionalFieldValue(wvn, "a") : null;
+            if (oca == null && app != null) {
+                Object fkt = getFkt(app);
+                Object nza = fkt != null ? getSingleton(app, fkt, BridgeSymbols.get("fkt.nza", "ik")) : null;
+                oca = nza != null ? invokeNoArgSafely(nza, "c") : null;
+            }
+            if (oca != null) {
+                double lat = readDoubleField(oca, "c", Double.NaN);
+                double lon = readDoubleField(oca, "d", Double.NaN);
+                if (GlMapBridgeService.isValidWgs84(lat, lon)) {
+                    currentLat = lat;
+                    currentLon = lon;
+                }
+                if (currentRoad.isEmpty() && wvn != null) {
+                    Object fallbackRoad = resolveOptionalFieldValue(wvn, "b");
+                    if (fallbackRoad instanceof String) {
+                        currentRoad = ((String) fallbackRoad).trim();
+                    }
+                }
+            }
+
+            // Alternate routes from wvn.j() + active index ((nak) wvn.c()).b
+            String[] altIds = new String[0];
+            String[] altSummaries = new String[0];
+            int[] altDur = new int[0];
+            int[] altDist = new int[0];
+            boolean[] altTolls = new boolean[0];
+            int[] altDelta = new int[0];
+            int selectedIdx = -1;
+
+            if (wvn != null && capabilities.isEnabled(BridgeCapabilityRegistry.CAP_ALT_ROUTES)) {
+                Object activeNbn = invokeNoArgSafely(wvn, "c");
+                if (activeNbn != null) {
+                    selectedIdx = readIntField(activeNbn, "b", -1);
+                }
+                Object rawAlts = invokeNoArgSafely(wvn, "j");
+                if (rawAlts instanceof Object[]) {
+                    Object[] arr = (Object[]) rawAlts;
+                    int count = Math.min(arr.length, 4);
+                    altIds = new String[count];
+                    altSummaries = new String[count];
+                    altDur = new int[count];
+                    altDist = new int[count];
+                    altTolls = new boolean[count];
+                    altDelta = new int[count];
+                    int baseDur = remainingDurSec;
+                    for (int i = 0; i < count; i++) {
+                        Object rwjl = arr[i];
+                        if (rwjl == null) {
+                            altIds[i] = "";
+                            altSummaries[i] = "";
+                            altDur[i] = -1;
+                            altDist[i] = -1;
+                            continue;
+                        }
+                        Object rNbm = resolveOptionalFieldValue(rwjl, "b");
+                        altIds[i] = extractRouteId(rNbm);
+                        altSummaries[i] = extractRouteSummary(rNbm);
+                        altDist[i] = readIntField(rwjl, "l", -1);
+                        Object rNar = resolveOptionalFieldValue(rwjl, "n");
+                        int rDur = rNar != null ? readDurationSeconds(invokeNoArgSafely(rNar, "a"), -1) : -1;
+                        altDur[i] = rDur;
+                        altDelta[i] = (rDur >= 0 && baseDur >= 0) ? (rDur - baseDur) : 0;
+                    }
+                }
+            }
+
+            long etaEpochMs = (remainingDurSec >= 0) ? (nowMs + (remainingDurSec * 1000L)) : 0L;
+
+            return new BridgeStateStore.NavSnapshot(
+                    status,
+                    routeId,
+                    destName,
+                    destAlias,
+                    destLat,
+                    destLon,
+                    wpNames,
+                    wpLats,
+                    wpLons,
+                    remainingDistM,
+                    remainingDurSec,
+                    etaEpochMs,
+                    nowMs,
+                    remainingToNextM,
+                    remainingToNextSec,
+                    currentLat,
+                    currentLon,
+                    currentBearing,
+                    polyEncoded,
+                    polyPoints,
+                    currentRoad,
+                    -1,
+                    maneuverType,
+                    maneuverText,
+                    nextRoad,
+                    distToManeuverM,
+                    altIds,
+                    altSummaries,
+                    altDur,
+                    altDist,
+                    altTolls,
+                    altDelta,
+                    selectedIdx,
+                    nowMs
+            );
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_NAV_TELEMETRY, t);
+            return null;
+        }
+    }
+
+    BridgeStateStore.EvSnapshot readEvSnapshot(
+            Application app,
+            Object jdbOrNull,
+            BridgeStateStore.NavSnapshot navSnap,
+            long nowMs
+    ) {
+        if (!capabilities.isEnabled(BridgeCapabilityRegistry.CAP_EV_TELEMETRY)) {
+            return null;
+        }
+        try {
+            Object fkt = getFkt(app);
+            float currentSocPct = -1f;
+            float arrivalSocPct = -1f;
+            float arrivalRangeKm = -1f;
+            boolean rangeLearnerReady = false;
+            String socSource = "UNAVAILABLE";
+
+            // 1. Live current battery from fkt.nO (fuu.a().c -> aeqa.d.c / aeqa.e.c)
+            if (fkt != null) {
+                Object fuu = getSingleton(app, fkt, BridgeSymbols.get("fkt.fuu", "nO"));
+                if (fuu != null) {
+                    Object aepy = invokeNoArgSafely(fuu, "a");
+                    Object aeqa = aepy != null ? resolveOptionalFieldValue(aepy, "c") : null;
+                    if (aeqa != null) {
+                        Object curWhObj = resolveOptionalFieldValue(aeqa, "d");
+                        Object capWhObj = resolveOptionalFieldValue(aeqa, "e");
+                        int curWh = curWhObj != null ? readIntField(curWhObj, "c", -1) : -1;
+                        int capWh = capWhObj != null ? readIntField(capWhObj, "c", -1) : -1;
+                        if (curWh >= 0 && capWh > 0) {
+                            currentSocPct = Math.max(0f, Math.min(100f, (curWh * 100f) / capWh));
+                            socSource = "MAPS_NATIVE";
+                        }
+                    }
+                }
+            }
+
+            // 2. Maps arrival SOC from quv.b(nbm.ae, destIndex, null)
+            Object jdb = jdbOrNull != null ? jdbOrNull : getLiveCarNavUiState(app);
+            List<String> chargerNames = new ArrayList<>();
+            List<Double> chargerLats = new ArrayList<>();
+            List<Double> chargerLons = new ArrayList<>();
+            List<Integer> chargerMins = new ArrayList<>();
+            List<Integer> chargerKw = new ArrayList<>();
+            List<String> chargerConn = new ArrayList<>();
+
+            if (jdb != null && navSnap != null && navSnap.isActive()) {
+                Object routeDesc = resolveOptionalFieldValue(jdb, BridgeSymbols.get("jdb.routeDesc", "e"));
+                Object allv = routeDesc != null ? resolveOptionalFieldValue(routeDesc, "ae") : null;
+                Object rawDests = resolveOptionalFieldValue(jdb, BridgeSymbols.get("jdb.destinations", "b"));
+                List<WaypointDetail> places = extractWaypointDetails(rawDests);
+
+                if (allv != null) {
+                    int stopCount = readIntMethod(allv, "g", 0);
+                    if (fkt != null && stopCount > 0) {
+                        Object quv = getSingleton(app, fkt, BridgeSymbols.get("fkt.quv", "zW"));
+                        if (quv != null) {
+                            try {
+                                Class<?> allvClass = app.getClassLoader().loadClass("allv");
+                                Method quvB = resolveMethod(quv.getClass(), "b", allvClass, int.class, Integer.class);
+                                Object qut = quvB.invoke(quv, allv, stopCount - 1, null);
+                                if (qut != null) {
+                                    Object qus = resolveOptionalFieldValue(qut, "b");
+                                    if (qus != null) {
+                                        int dispPct = readIntField(qus, "f", -1);
+                                        if (dispPct >= 0 && dispPct <= 100) {
+                                            arrivalSocPct = (float) dispPct;
+                                            socSource = "MAPS_NATIVE";
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+
+                    // Extract charging stops along route
+                    Method allvGetStop = null;
+                    Method nbmIsCharger = null;
+                    try {
+                        allvGetStop = resolveMethod(allv.getClass(), "h", int.class);
+                        Class<?> aiyvClass = app.getClassLoader().loadClass("aiyv");
+                        nbmIsCharger = resolveMethod(routeDesc.getClass(), "ap", aiyvClass);
+                    } catch (Throwable ignored) {
+                    }
+                    if (allvGetStop != null && nbmIsCharger != null) {
+                        for (int i = 0; i < stopCount; i++) {
+                            try {
+                                Object nbd = allvGetStop.invoke(allv, i);
+                                Object aiyv = nbd != null ? resolveOptionalFieldValue(nbd, "e") : null;
+                                if (aiyv != null && Boolean.TRUE.equals(nbmIsCharger.invoke(null, aiyv))) {
+                                    int chargeSec = readIntField(aiyv, "c", -1);
+                                    WaypointDetail wp = (i < places.size()) ? places.get(i) : null;
+                                    chargerNames.add(wp != null ? wp.name : "Charging Stop");
+                                    chargerLats.add(wp != null ? wp.lat : 0.0);
+                                    chargerLons.add(wp != null ? wp.lon : 0.0);
+                                    chargerMins.add(chargeSec > 0 ? Math.max(1, Math.round(chargeSec / 60f)) : -1);
+                                    chargerKw.add(-1);
+                                    chargerConn.add("");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. BYD RangeLearner empirical projection (when present in patched APK)
+            if (app != null && navSnap != null && navSnap.isActive() && navSnap.remainingDistanceM >= 0) {
+                try {
+                    Class<?> learnerClass = app.getClassLoader().loadClass(
+                            "app.morphe.extension.mapsautomotive.patches.BydRangeLearner");
+                    Method isReadyM = learnerClass.getDeclaredMethod("isReady");
+                    isReadyM.setAccessible(true);
+                    rangeLearnerReady = Boolean.TRUE.equals(isReadyM.invoke(null));
+
+                    double remainingKm = navSnap.remainingDistanceM / 1000.0;
+                    Method projM = learnerClass.getDeclaredMethod("computeProjection", double.class);
+                    projM.setAccessible(true);
+                    Object proj = projM.invoke(null, remainingKm);
+                    if (proj != null) {
+                        double pCurSoc = readDoubleField(proj, "currentSocPct", Double.NaN);
+                        double pArrSoc = readDoubleField(proj, "arrivalSocPct", Double.NaN);
+                        double pArrRange = readDoubleField(proj, "arrivalRangeKm", Double.NaN);
+                        if (!Double.isNaN(pCurSoc) && pCurSoc >= 0.0) {
+                            currentSocPct = (float) pCurSoc;
+                        }
+                        if (!Double.isNaN(pArrRange) && pArrRange >= 0.0) {
+                            arrivalRangeKm = (float) pArrRange;
+                        }
+                        if (rangeLearnerReady && !Double.isNaN(pArrSoc)) {
+                            arrivalSocPct = (float) Math.max(0.0, Math.min(100.0, pArrSoc));
+                            socSource = "BYD_RANGE_LEARNER";
+                        } else if (arrivalSocPct < 0f && !Double.isNaN(pArrSoc)) {
+                            arrivalSocPct = (float) Math.max(0.0, Math.min(100.0, pArrSoc));
+                            socSource = "BYD_RANGE_LEARNER";
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Optional extension class not present in non-BYD builds.
+                }
+            }
+
+            boolean available = (currentSocPct >= 0f || arrivalSocPct >= 0f || !chargerNames.isEmpty());
+            boolean lowBatteryWarning = (arrivalSocPct >= 0f && arrivalSocPct < 15f);
+
+            int cn = chargerNames.size();
+            double[] cLats = new double[cn];
+            double[] cLons = new double[cn];
+            int[] cMins = new int[cn];
+            int[] cKw = new int[cn];
+            for (int i = 0; i < cn; i++) {
+                cLats[i] = chargerLats.get(i);
+                cLons[i] = chargerLons.get(i);
+                cMins[i] = chargerMins.get(i);
+                cKw[i] = chargerKw.get(i);
+            }
+
+            return new BridgeStateStore.EvSnapshot(
+                    available,
+                    socSource,
+                    currentSocPct,
+                    arrivalSocPct,
+                    arrivalRangeKm,
+                    rangeLearnerReady,
+                    lowBatteryWarning,
+                    chargerNames.toArray(new String[0]),
+                    cLats,
+                    cLons,
+                    cMins,
+                    cKw,
+                    chargerConn.toArray(new String[0]),
+                    nowMs
+            );
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_EV_TELEMETRY, t);
+            return null;
+        }
+    }
+
+    BridgeStateStore.VoiceSnapshot readVoiceGuidance(Application app, long nowMs) {
+        if (!capabilities.isEnabled(BridgeCapabilityRegistry.CAP_VOICE_GUIDANCE_CONTROL)) {
+            return null;
+        }
+        try {
+            Object fkt = getFkt(app);
+            if (fkt == null) return null;
+            Object xlt = getSingleton(app, fkt, BridgeSymbols.get("fkt.xlt", "po"));
+            if (xlt == null) return null;
+            Object xlu = invokeNoArgSafely(xlt, "b");
+            if (xlu == null) {
+                xlu = invokeNoArgSafely(xlt, "c");
+            }
+            String mode = mapXluToMode(xlu);
+            return new BridgeStateStore.VoiceSnapshot(mode, nowMs);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_VOICE_GUIDANCE_CONTROL, t);
+            return null;
+        }
+    }
+
+    // =========================================================================
+    // Tier 2 Readers: Place Details Card (kfv/kdo) & Visible Search List (jgo)
+    // =========================================================================
+
+    BridgeStateStore.PlaceSnapshot readPlaceDetailsSnapshot(Application app, long nowMs) {
+        if (!capabilities.isEnabled(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ)) {
+            return null;
+        }
+        final Object frw = activeFrwRef.get();
+        if (frw == null) {
+            return null;
+        }
+        try {
+            return runOnMainThread(() -> {
+                Object top = getTopOverlay(frw);
+                if (top == null) {
+                    return BridgeStateStore.PlaceSnapshot.hidden(nowMs);
+                }
+                Object ikq = extractIkqFromPlaceOverlay(top);
+                if (ikq == null) {
+                    return BridgeStateStore.PlaceSnapshot.hidden(nowMs);
+                }
+                return buildPlaceSnapshotFromIkq(ikq, nowMs);
+            });
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ, t);
+            return null;
+        }
+    }
+
+    BridgeStateStore.SearchUiSnapshot readVisibleSearchListSnapshot(
+            BridgeStateStore.NavSnapshot navSnap,
+            long nowMs
+    ) {
+        if (!capabilities.isEnabled(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ)) {
+            return null;
+        }
+        final Object frw = activeFrwRef.get();
+        if (frw == null) {
+            return null;
+        }
+        try {
+            List<BridgeStateStore.SearchUiItem> rawItems = runOnMainThread(() -> {
+                Object jgo = getActiveSearchOverlay(frw);
+                if (jgo == null) {
+                    return null;
+                }
+                Object jmh = resolveOptionalFieldValue(jgo, "o");
+                Object jmg = jmh != null ? resolveOptionalFieldValue(jmh, "s") : null;
+                Object rawList = jmg != null ? resolveOptionalFieldValue(jmg, "w") : null;
+                if (!(rawList instanceof List<?>)) {
+                    return Collections.<BridgeStateStore.SearchUiItem>emptyList();
+                }
+                List<?> jkrList = (List<?>) rawList;
+                List<BridgeStateStore.SearchUiItem> items = new ArrayList<>(Math.min(jkrList.size(), BridgeStateStore.MAX_SEARCH_UI_ITEMS));
+                for (Object jkr : jkrList) {
+                    if (items.size() >= BridgeStateStore.MAX_SEARCH_UI_ITEMS) break;
+                    BridgeStateStore.SearchUiItem item = jkr == null ? null : extractSearchItemFromJkr(jkr, navSnap);
+                    if (item == null) break; // Keep exported positions aligned with the visible list.
+                    items.add(item);
+                }
+                return items;
+            });
+
+            if (rawItems == null) {
+                return stateStore.updateSearchUi(false, "", false, Collections.emptyList());
+            }
+            boolean isAlong = navSnap != null && navSnap.isActive();
+            List<BridgeStateStore.SearchUiItem> enriched = isAlong
+                    ? BridgeStateStore.enrichAndFilterAlongRoute(
+                            rawItems, navSnap.remainingPolylinePoints, false, -1, -1)
+                    : rawItems;
+            String prevQuery = stateStore.getLatestSearchUi() != null ? stateStore.getLatestSearchUi().query : "";
+            BridgeStateStore.SearchUiSnapshot updated =
+                    stateStore.updateSearchUi(true, prevQuery, isAlong, enriched);
+            return updated != null ? updated : stateStore.getLatestSearchUi();
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ, t);
+            return null;
+        }
+    }
+
+    // =========================================================================
+    // CommandBackend Implementation (10 Native Commands)
+    // =========================================================================
+
+    @Override
+    public CommandRouter.CommandOutcome navigate(
+            Application app,
+            long commandId,
+            double lat,
+            double lon,
+            String name,
+            String placeId,
+            String alias
+    ) {
+        try {
+            Object ikq = createIkq(app, lat, lon, name, placeId);
+            if (ikq != null && startOrUpdateGuidance(
+                    app, Collections.singletonList(ikq), "PLACE_DETAILS", "INTENT_NAVIGATE_VOICE", null, null)) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_OK, "NATIVE", null);
+            }
+        } catch (TimeoutException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE,
+                    CommandRouter.STATUS_EXECUTION_FAILED, "NAVIGATION_RESULT_UNCONFIRMED", null);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_NATIVE_NAVIGATE, t);
+        }
+
+        // Safe Intent fallback when native guidance fetch fails or Maps not fully warmed up
+        if (app != null && GlMapBridgeService.isValidWgs84(lat, lon)) {
+            try {
+                String uriStr = String.format(Locale.US, "google.navigation:q=%.6f,%.6f", lat, lon);
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
+                intent.setPackage(app.getPackageName());
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                app.startActivity(intent);
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_OK, "FALLBACK_INTENT", null);
+            } catch (Throwable ignored) {
+            }
+        }
+        return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_EXECUTION_FAILED, "NAVIGATE_FAILED", null);
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome addStop(
+            Application app,
+            long commandId,
+            double lat,
+            double lon,
+            String name,
+            String placeId,
+            String position
+    ) {
+        try {
+            Object jdb = getLiveCarNavUiState(app);
+            if (!hasActiveGuidance(jdb)) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NO_JDB", null);
+            }
+            Object rawDests = resolveField(jdb.getClass(), BridgeSymbols.get("jdb.destinations", "b")).get(jdb);
+            if (!(rawDests instanceof List<?>) || ((List<?>) rawDests).isEmpty()) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NO_CURRENT_DESTS", null);
+            }
+            Object newStopIkq = createIkq(app, lat, lon, name, placeId);
+            if (newStopIkq == null) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED, "IKQ_BUILD_FAILED", null);
+            }
+            List<Object> currentDests = new ArrayList<>((List<?>) rawDests);
+            List<Object> updatedDests = new ArrayList<>(currentDests.size() + 1);
+            if ("END".equals(position) && currentDests.size() >= 1) {
+                // Insert right before final destination so final destination stays intact
+                for (int i = 0; i < currentDests.size() - 1; i++) {
+                    updatedDests.add(currentDests.get(i));
+                }
+                updatedDests.add(newStopIkq);
+                updatedDests.add(currentDests.get(currentDests.size() - 1));
+            } else {
+                // Insert as immediate next stop while keeping existing waypoints and final destination
+                updatedDests.add(newStopIkq);
+                updatedDests.addAll(currentDests);
+            }
+
+            Object routeDesc = resolveField(jdb.getClass(), BridgeSymbols.get("jdb.routeDesc", "e")).get(jdb);
+            String routeId = extractRouteId(routeDesc);
+            if (routeId.isEmpty()) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NO_ROUTE_ID", null);
+            }
+            if (startOrUpdateGuidance(app, updatedDests, "PLACE_DETAILS", "STOPS_MANAGEMENT_ADD_STOP", routeId, currentDests)) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_OK, "NATIVE", null);
+            }
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED, "ADD_STOP_FAILED", null);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_ADD_WAYPOINT, t);
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED, t.getClass().getSimpleName(), null);
+        }
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome removeStop(Application app, long commandId, int waypointIndex) {
+        try {
+            Object fkt = getFkt(app);
+            if (fkt == null) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_REMOVE_STOP, CommandRouter.STATUS_EXECUTION_FAILED, "NO_FKT", null);
+            }
+            Object wmr = getSingleton(app, fkt, BridgeSymbols.get("fkt.wmr", "uA"));
+            if (wmr == null) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_REMOVE_STOP, CommandRouter.STATUS_EXECUTION_FAILED, "NO_WMR", null);
+            }
+            Object jdb = getLiveCarNavUiState(app);
+            if (!hasActiveGuidance(jdb)) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_REMOVE_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NOT_NAVIGATING", null);
+            }
+            Object rawDests = resolveField(jdb.getClass(), BridgeSymbols.get("jdb.destinations", "b")).get(jdb);
+            if (!(rawDests instanceof List<?>) || waypointIndex < 0 || waypointIndex >= ((List<?>) rawDests).size() - 1) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_REMOVE_STOP, CommandRouter.STATUS_INDEX_OUT_OF_RANGE, "WAYPOINT_INDEX_INVALID", null);
+            }
+            Object waypoint = ((List<?>) rawDests).get(waypointIndex);
+            Object stop = resolveField(waypoint.getClass(), "e").get(waypoint);
+            Method remove = resolveMethod(wmr.getClass(), "c", app.getClassLoader().loadClass("ncl"));
+            boolean removed = awaitNativeResult(remove.invoke(wmr, stop));
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_REMOVE_STOP,
+                    removed ? CommandRouter.STATUS_OK : CommandRouter.STATUS_EXECUTION_FAILED,
+                    removed ? "NATIVE" : "REMOVE_REJECTED", null);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_REMOVE_WAYPOINT, t);
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_REMOVE_STOP, CommandRouter.STATUS_EXECUTION_FAILED, t.getClass().getSimpleName(), null);
+        }
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome cancelNavigation(Application app, long commandId) {
+        try {
+            Object fkt = getFkt(app);
+            if (fkt == null) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_CANCEL_NAVIGATION, CommandRouter.STATUS_EXECUTION_FAILED, "NO_FKT", null);
+            }
+            final Object jez = getSingleton(app, fkt, BridgeSymbols.get("fkt.jez", "wv"));
+            if (jez == null) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_CANCEL_NAVIGATION, CommandRouter.STATUS_EXECUTION_FAILED, "NO_JEZ", null);
+            }
+            Boolean ok = runOnMainThread(() -> {
+                if (!Boolean.TRUE.equals(resolveMethod(jez.getClass(), "o").invoke(jez))) return Boolean.FALSE;
+                resolveMethod(jez.getClass(), "n").invoke(jez);
+                return Boolean.TRUE;
+            });
+            if (Boolean.TRUE.equals(ok)) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_CANCEL_NAVIGATION, CommandRouter.STATUS_OK, "NATIVE", null);
+            }
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_CANCEL_NAVIGATION, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NOT_NAVIGATING", null);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_CANCEL_NAVIGATION, t);
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_CANCEL_NAVIGATION, CommandRouter.STATUS_EXECUTION_FAILED, t.getClass().getSimpleName(), null);
+        }
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome openNativeSearch(
+            Application app,
+            long commandId,
+            String query,
+            boolean alongRoute,
+            boolean aheadOnly,
+            int maxDetourM,
+            int maxDetourSec,
+            String categoryPreset,
+            boolean bringToFront
+    ) {
+        boolean nativeUiTriggered = false;
+        final Object frw = activeFrwRef.get();
+
+        // 1. Trigger Native Maps Automotive Search UI (jgo) when Maps Activity is ready
+        if (frw != null && app != null) {
+            try {
+                Boolean opened = runOnMainThread(() -> {
+                    Object otr = buildOtr(app.getClassLoader(), query);
+                    if (otr == null) return Boolean.FALSE;
+                    Object ikx = resolveField(frw.getClass(), BridgeSymbols.get("frw.ikx", "r")).get(frw);
+                    if (ikx == null) return Boolean.FALSE;
+                    Class<?> otrClass = app.getClassLoader().loadClass("otr");
+                    Class<?> jwmClass = app.getClassLoader().loadClass("jwm");
+
+                    if (alongRoute) {
+                        Object isj = resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.navController", "z"));
+                        if (isj == null) {
+                            Object gan = resolveOptionalFieldValue(frw, BridgeSymbols.get("frw.gan", "j"));
+                            Object pgdF = gan != null ? resolveOptionalFieldValue(gan, "f") : null;
+                            isj = pgdF != null ? resolveOptionalFieldValue(pgdF, "a") : null;
+                        }
+                        if (isj != null) {
+                            Object jwmEnum = findEnumConstant(jwmClass, "ADD_STOP_CATEGORICAL");
+                            Method m = resolveMethod(isj.getClass(), "a", otrClass, jwmClass, boolean.class, boolean.class);
+                            m.invoke(isj, otr, jwmEnum, Boolean.FALSE, Boolean.FALSE);
+                            return Boolean.TRUE;
+                        }
+                    } else {
+                        Object ilh = resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.freeNavController", "G"));
+                        if (ilh != null) {
+                            Object jwmEnum = findEnumConstant(jwmClass, "INTENT_SEARCH_VOICE");
+                            Method m = resolveMethod(ilh.getClass(), "a", otrClass, jwmClass, boolean.class, boolean.class);
+                            m.invoke(ilh, otr, jwmEnum, Boolean.FALSE, Boolean.FALSE);
+                            return Boolean.TRUE;
+                        }
+                    }
+                    return Boolean.FALSE;
+                });
+                nativeUiTriggered = Boolean.TRUE.equals(opened);
+            } catch (Throwable t) {
+                capabilities.recordFailure(
+                        alongRoute ? BridgeCapabilityRegistry.CAP_SEARCH_ALONG_ROUTE : BridgeCapabilityRegistry.CAP_OPEN_NATIVE_SEARCH,
+                        t
+                );
+            }
+        }
+
+        // 2. Also execute Path A++ headless SAR / nearby search so Gemini gets filtered detour results
+        //    (detourDistanceM, detourSec, distanceAlongRouteM, isAheadOnRoute) immediately for AC-2.
+        BridgeStateStore.NavSnapshot navSnap = stateStore.getLatestNav();
+        GlMapBridgeService.PlacePoint fallbackLoc = (navSnap != null && navSnap.isActive())
+                ? new GlMapBridgeService.PlacePoint(navSnap.destName, navSnap.destLat, navSnap.destLon)
+                : null;
+        Object liveJdb = getLiveCarNavUiState(app);
+
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<String> statusRef = new AtomicReference<>("ERROR");
+        final AtomicReference<List<BridgeStateStore.SearchUiItem>> itemsRef = new AtomicReference<>(Collections.emptyList());
+
+        MapsSearchEngine.SearchHandle search = searchBackend.executeRich(
+                app,
+                query,
+                10,
+                fallbackLoc,
+                liveJdb,
+                alongRoute,
+                new MapsSearchEngine.RichCallback() {
+                    @Override
+                    public void onResults(String status, List<BridgeStateStore.SearchUiItem> results) {
+                        statusRef.set(status);
+                        itemsRef.set(results != null ? results : Collections.emptyList());
+                        latch.countDown();
+                    }
+
+                    @Override
+                    public void onCancelled() {
+                        statusRef.set("CANCELLED");
+                        latch.countDown();
+                    }
+                }
+        );
+
+        try {
+            if (!latch.await(10_000L, TimeUnit.MILLISECONDS)) {
+                if (search != null) search.cancel();
+                statusRef.set("TIMEOUT");
+            }
+        } catch (InterruptedException e) {
+            if (search != null) search.cancel();
+            Thread.currentThread().interrupt();
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_OPEN_NATIVE_SEARCH,
+                    CommandRouter.STATUS_EXECUTION_FAILED, "INTERRUPTED", null);
+        }
+
+        List<BridgeStateStore.SearchUiItem> rawItems = itemsRef.get();
+        List<PolylineUtils.LatLon> poly = navSnap != null ? navSnap.remainingPolylinePoints : Collections.emptyList();
+        List<BridgeStateStore.SearchUiItem> filtered = alongRoute
+                ? BridgeStateStore.enrichAndFilterAlongRoute(rawItems, poly, aheadOnly, maxDetourM, maxDetourSec)
+                : rawItems;
+
+        BridgeStateStore.NavSnapshot currentNav = stateStore.getLatestNav();
+        boolean routeChanged = alongRoute && (currentNav == null || !currentNav.isActive()
+                || !currentNav.routeId.equals(navSnap != null ? navSnap.routeId : ""));
+        if (nativeUiTriggered) {
+            BridgeStateStore.SearchUiSnapshot visible = readVisibleSearchListSnapshot(currentNav, System.currentTimeMillis());
+            if (visible != null) {
+                GlMapBridgeService.emitBridgeEvent(BridgeStateStore.TOPIC_SEARCH_UI, visible.toBundle());
+            }
+        }
+
+        boolean resultsReady = "OK".equals(statusRef.get()) && !routeChanged;
+        if (nativeUiTriggered || resultsReady) {
+            Bundle result = new Bundle();
+            result.putBoolean("nativeUiOpened", nativeUiTriggered);
+            if (resultsReady) {
+                // These candidates have their own order and are never a source of native list indexes.
+                Bundle candidates = new BridgeStateStore.SearchUiSnapshot(
+                        false, 0L, query, alongRoute, filtered, System.currentTimeMillis()).toBundle();
+                candidates.putString("distanceMetric", alongRoute ? "OFFSET_FROM_ROUTE" : "UNAVAILABLE");
+                if (alongRoute) candidates.putString("routeId", currentNav.routeId);
+                result.putBundle("candidates", candidates);
+            }
+            return new CommandRouter.CommandOutcome(
+                    commandId, CommandRouter.CMD_OPEN_NATIVE_SEARCH, CommandRouter.STATUS_OK,
+                    nativeUiTriggered ? (resultsReady ? "NATIVE_UI_AND_RESULTS" : "NATIVE_UI_ONLY") : "HEADLESS_RESULTS",
+                    result
+            );
+        }
+
+        // Last-resort geo: Intent fallback for non-SAR when Maps Activity isn't ready
+        if (!alongRoute && app != null) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(query)));
+                intent.setPackage(app.getPackageName());
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                app.startActivity(intent);
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_OPEN_NATIVE_SEARCH, CommandRouter.STATUS_OK, "FALLBACK_INTENT", null);
+            } catch (Throwable ignored) {
+            }
+        }
+        return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_OPEN_NATIVE_SEARCH, CommandRouter.STATUS_EXECUTION_FAILED, statusRef.get(), null);
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome selectSearchResult(
+            Application app,
+            long commandId,
+            int index1Based,
+            String action,
+            BridgeStateStore.SearchUiItem item
+    ) {
+        final int idx0 = index1Based - 1;
+        // Recheck the actual row on the UI thread before acting on the exported selection.
+        final Object frw = activeFrwRef.get();
+        if (frw == null) {
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_SEARCH_RESULT, CommandRouter.STATUS_MAPS_NOT_IN_FOREGROUND, "ACTIVITY_NOT_READY", null);
+        }
+        try {
+            Boolean selected = runOnMainThread(() -> {
+                Object jgo = getActiveSearchOverlay(frw);
+                if (jgo == null) return Boolean.FALSE;
+                Object jmh = resolveOptionalFieldValue(jgo, "o");
+                Object jmg = jmh != null ? resolveOptionalFieldValue(jmh, "s") : null;
+                Object rawList = jmg != null ? resolveOptionalFieldValue(jmg, "w") : null;
+                if (!(rawList instanceof List<?>)) return Boolean.FALSE;
+                List<?> list = (List<?>) rawList;
+                if (idx0 < 0 || idx0 >= list.size()) return Boolean.FALSE;
+                Object jkr = list.get(idx0);
+                BridgeStateStore.SearchUiItem liveItem = extractSearchItemFromJkr(jkr, null);
+                if (liveItem == null || !item.samePlace(liveItem)) return Boolean.FALSE;
+                if ("PREVIEW".equals(action)) {
+                    Class<?> jkrClass = app.getClassLoader().loadClass("jkr");
+                    Method selectM = resolveMethod(jgo.getClass(), "B", jkrClass, int.class);
+                    selectM.invoke(jgo, jkr, idx0);
+                }
+                return Boolean.TRUE;
+            });
+            if (!Boolean.TRUE.equals(selected)) {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_SEARCH_RESULT,
+                        CommandRouter.STATUS_STALE_EPOCH, "NATIVE_LIST_CHANGED", null);
+            }
+            CommandRouter.CommandOutcome outcome;
+            if ("ADD_STOP".equals(action)) {
+                outcome = addStop(app, commandId, item.lat, item.lon, item.name, item.placeId, "NEXT");
+            } else if ("NAVIGATE".equals(action)) {
+                outcome = navigate(app, commandId, item.lat, item.lon, item.name, item.placeId, "");
+            } else {
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_SEARCH_RESULT,
+                        CommandRouter.STATUS_OK, "NATIVE_UI_TAP", null);
+            }
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_SEARCH_RESULT,
+                    outcome.status, outcome.reasonCode, outcome.resultBundle);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_SELECT_NATIVE_SEARCH_RESULT, t);
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_SEARCH_RESULT, CommandRouter.STATUS_EXECUTION_FAILED, t.getClass().getSimpleName(), null);
+        }
+    }
+
+    @Override
+    public BridgeStateStore.RouteOptionsSnapshot setRouteOptions(
+            Application app,
+            Boolean avoidTolls,
+            Boolean avoidHighways,
+            Boolean avoidFerries
+    ) {
+        return routeOptionsBackend.setRouteOptions(app, avoidTolls, avoidHighways, avoidFerries);
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome selectAlternateRoute(
+            Application app,
+            long commandId,
+            int routeIndex,
+            String routeId
+    ) {
+        try {
+            // 1. Active guidance route switch via wmr.f(routeId)
+            if (routeId != null && !routeId.isEmpty()) {
+                Object fkt = getFkt(app);
+                Object wmr = fkt != null ? getSingleton(app, fkt, BridgeSymbols.get("fkt.wmr", "uA")) : null;
+                if (wmr != null) {
+                    BridgeStateStore.NavSnapshot live = readNavSnapshot(app, null, System.currentTimeMillis());
+                    if (live == null || !live.isActive() || !java.util.Arrays.asList(live.altRouteIds).contains(routeId)) {
+                        return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_ALTERNATE_ROUTE,
+                                CommandRouter.STATUS_NO_ACTIVE_ROUTE, "ALTERNATE_ROUTE_CHANGED", null);
+                    }
+                    boolean switched = awaitNativeResult(resolveMethod(wmr.getClass(), "f", String.class).invoke(wmr, routeId));
+                    return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_ALTERNATE_ROUTE,
+                            switched ? CommandRouter.STATUS_OK : CommandRouter.STATUS_EXECUTION_FAILED,
+                            switched ? "NATIVE_GUIDANCE" : "SWITCH_REJECTED", null);
+                }
+            }
+
+            // 2. Pre-nav preview switch via ((kfv) top).o.k(routeIndex)
+            final Object frw = activeFrwRef.get();
+            if (frw != null && routeIndex >= 0) {
+                Boolean ok = runOnMainThread(() -> {
+                    Object top = getTopOverlay(frw);
+                    if (top != null && "kfv".equals(top.getClass().getSimpleName())) {
+                        Object kah = resolveField(top.getClass(), "o").get(top);
+                        if (kah != null) {
+                            resolveMethod(kah.getClass(), "k", int.class).invoke(kah, routeIndex);
+                            return Boolean.TRUE;
+                        }
+                    }
+                    return Boolean.FALSE;
+                });
+                if (Boolean.TRUE.equals(ok)) {
+                    return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_ALTERNATE_ROUTE, CommandRouter.STATUS_OK, "NATIVE_PREVIEW", null);
+                }
+            }
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_ALTERNATE_ROUTE, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "SWITCH_UNAVAILABLE", null);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_SELECT_ALTERNATE_ROUTE, t);
+            return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_SELECT_ALTERNATE_ROUTE, CommandRouter.STATUS_EXECUTION_FAILED, t.getClass().getSimpleName(), null);
+        }
+    }
+
+    @Override
+    public BridgeStateStore.VoiceSnapshot setVoiceGuidance(Application app, String mode) {
+        try {
+            Object fkt = getFkt(app);
+            if (fkt == null) return null;
+            Object xlt = getSingleton(app, fkt, BridgeSymbols.get("fkt.xlt", "po"));
+            if (xlt == null) return null;
+            Class<?> xluClass = app.getClassLoader().loadClass("xlu");
+            String enumName = "ALERTS_ONLY".equals(mode) ? "MINIMAL" : mode;
+            Object xluVal = findEnumConstant(xluClass, enumName);
+            if (xluVal == null) return null;
+            Method setM = resolveMethod(xlt.getClass(), "i", xluClass);
+            Boolean ok = runOnMainThread(() -> {
+                setM.invoke(xlt, xluVal);
+                return Boolean.TRUE;
+            });
+            if (Boolean.TRUE.equals(ok)) {
+                return new BridgeStateStore.VoiceSnapshot(mode, System.currentTimeMillis());
+            }
+            return null;
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_VOICE_GUIDANCE_CONTROL, t);
+            return null;
+        }
+    }
+
+    @Override
+    public BridgeStateStore.CameraSnapshot controlMapCamera(Application app, String action, float zoomLevel) {
+        final Object frw = activeFrwRef.get();
+        if (frw == null) {
+            return null;
+        }
+        try {
+            return runOnMainThread(() -> {
+                Object gan = resolveField(frw.getClass(), BridgeSymbols.get("frw.gan", "j")).get(frw);
+                Object ikx = resolveField(frw.getClass(), BridgeSymbols.get("frw.ikx", "r")).get(frw);
+                float zoom = readZoomLevelUnsafe(ikx);
+                String camMode = "UNKNOWN";
+
+                if ("RECENTER".equals(action)) {
+                    if (gan != null) {
+                        resolveMethod(gan.getClass(), "e").invoke(gan);
+                        camMode = "FOLLOWING";
+                    }
+                } else if ("OVERVIEW".equals(action)) {
+                    Object pgdF = gan != null ? resolveOptionalFieldValue(gan, "f") : null;
+                    Object isj = pgdF != null ? resolveOptionalFieldValue(pgdF, "a") : null;
+                    if (isj != null) {
+                        Class<?> iqxClass = app.getClassLoader().loadClass("iqx");
+                        Constructor<?> ctor = iqxClass.getDeclaredConstructor(Object.class, int.class);
+                        ctor.setAccessible(true);
+                        Runnable r = (Runnable) ctor.newInstance(isj, 12);
+                        r.run();
+                        camMode = "OVERVIEW";
+                    }
+                } else if ("SHOW_ALTERNATES".equals(action)) {
+                    Object pgdG = gan != null ? resolveOptionalFieldValue(gan, "g") : null;
+                    if (pgdG != null) {
+                        resolveMethod(pgdG.getClass(), "j").invoke(pgdG);
+                        camMode = "OVERVIEW";
+                    }
+                } else if ("ZOOM_IN".equals(action) || "ZOOM_OUT".equals(action) || "SET_ZOOM".equals(action)) {
+                    Object iif = ikx != null ? resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.mapButtons", "k")) : null;
+                    Object ija = iif != null ? resolveOptionalFieldValue(iif, "b") : null;
+                    if (ija != null) {
+                        if ("ZOOM_IN".equals(action)) {
+                            resolveMethod(ija.getClass(), "c", float.class).invoke(ija, 1.0f);
+                        } else if ("ZOOM_OUT".equals(action)) {
+                            resolveMethod(ija.getClass(), "c", float.class).invoke(ija, -1.0f);
+                        } else {
+                            resolveMethod(ija.getClass(), "d", float.class).invoke(ija, zoomLevel);
+                        }
+                        zoom = readZoomLevelUnsafe(ikx);
+                        camMode = "FREE_PAN";
+                    }
+                }
+                return new BridgeStateStore.CameraSnapshot(camMode, zoom, System.currentTimeMillis());
+            });
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_MAP_CAMERA_CONTROL, t);
+            return null;
+        }
+    }
+
+    // =========================================================================
+    // Internal Navigation / Directions / Overlay / Placemark Helpers
+    // =========================================================================
+
+    private boolean startOrUpdateGuidance(
+            Application app,
+            List<Object> destIkqs,
+            String jevName,
+            String jwmName,
+            String expectedRouteId,
+            List<Object> expectedDestinations
+    ) throws Throwable {
+        Object fkt = getFkt(app);
+        if (fkt == null || destIkqs == null || destIkqs.isEmpty()) return false;
+        ClassLoader cl = app.getClassLoader();
+
+        Object hzn = getSingleton(app, fkt, BridgeSymbols.get("fkt.hzn", "Av"));
+        final Object jez = getSingleton(app, fkt, BridgeSymbols.get("fkt.jez", "wv"));
+        if (hzn == null || jez == null) return false;
+
+        // Build hzx via hzo builder: hzo.i(ajbs.TURN_BY_TURN); hzo.h(2); hzo.a()
+        Class<?> hzoClass = cl.loadClass("hzo");
+        Object hzo = hzoClass.getDeclaredConstructor().newInstance();
+        Class<?> ajbsClass = cl.loadClass("ajbs");
+        Object turnByTurn = findEnumConstant(ajbsClass, "TURN_BY_TURN");
+        resolveMethod(hzoClass, "i", ajbsClass).invoke(hzo, turnByTurn);
+        resolveMethod(hzoClass, "h", int.class).invoke(hzo, 2);
+        Object hzx = resolveMethod(hzoClass, "a").invoke(hzo);
+
+        Object hza = resolveMethod(hzn.getClass(), "a").invoke(hzn);
+        Class<?> aodpClass = cl.loadClass("aodp");
+        Class<?> hzxClass = cl.loadClass("hzx");
+        Method fetchSuspend = null;
+        for (Method m : hza.getClass().getMethods()) {
+            if ("a".equals(m.getName()) && m.getParameterTypes().length == 4
+                    && m.getParameterTypes()[1] == hzxClass
+                    && m.getParameterTypes()[3] == aodpClass) {
+                fetchSuspend = m;
+                break;
+            }
+        }
+        if (fetchSuspend == null) return false;
+
+        // Dynamically construct j$.time.Duration (or java.time.Duration) matching parameter[2]
+        Class<?> durationClass = fetchSuspend.getParameterTypes()[2];
+        Object timeoutDuration = durationClass.getMethod("ofSeconds", long.class).invoke(null, 5L);
+
+        Object emptyCoroutineContext = resolveField(cl.loadClass("aosg"), "b").get(null);
+        final CompletableFuture<Object> future = new CompletableFuture<>();
+        Object continuation = Proxy.newProxyInstance(
+                cl,
+                new Class<?>[]{aodpClass},
+                (proxy, method, args) -> {
+                    String mName = method.getName();
+                    if ("p".equals(mName)) return emptyCoroutineContext;
+                    if ("q".equals(mName)) {
+                        future.complete(args != null && args.length > 0 ? args[0] : null);
+                        return null;
+                    }
+                    if ("toString".equals(mName)) return "GlBridgeContinuation";
+                    if ("hashCode".equals(mName)) return System.identityHashCode(proxy);
+                    if ("equals".equals(mName)) return proxy == (args != null && args.length > 0 ? args[0] : null);
+                    return null;
+                }
+        );
+
+        Object immediate = fetchSuspend.invoke(hza, destIkqs, hzx, timeoutDuration, continuation);
+        Object hzs;
+        if (immediate != null && immediate.getClass().getSimpleName().equals("hzs")) {
+            hzs = immediate;
+        } else {
+            hzs = future.get(DIRECTIONS_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        }
+        if (hzs == null || !hzs.getClass().getSimpleName().equals("hzs")) {
+            return false;
+        }
+
+        // Build jew(jev, jwm) and call jez.e(hzs, app, jew) on Main Thread
+        Class<?> jevClass = cl.loadClass("jev");
+        Class<?> jwmClass = cl.loadClass("jwm");
+        Class<?> jewClass = cl.loadClass("jew");
+        Class<?> hzsClass = cl.loadClass("hzs");
+        Object jevVal = findEnumConstant(jevClass, jevName);
+        Object jwmVal = findEnumConstant(jwmClass, jwmName);
+        Constructor<?> jewCtor = jewClass.getDeclaredConstructor(jevClass, jwmClass);
+        jewCtor.setAccessible(true);
+        final Object jew = jewCtor.newInstance(jevVal, jwmVal);
+        final Method jezStart = resolveMethod(jez.getClass(), "e", hzsClass, Context.class, jewClass);
+        final Object finalHzs = hzs;
+
+        Object started = runOnMainThread(() -> {
+            if (expectedRouteId != null) {
+                Object live = getLiveCarNavUiState(app);
+                if (!hasActiveGuidance(live)) return null;
+                Object route = resolveField(live.getClass(), BridgeSymbols.get("jdb.routeDesc", "e")).get(live);
+                Object destinations = resolveField(live.getClass(), BridgeSymbols.get("jdb.destinations", "b")).get(live);
+                if (!expectedRouteId.equals(extractRouteId(route)) || !expectedDestinations.equals(destinations)) {
+                    return null;
+                }
+            }
+            return jezStart.invoke(jez, finalHzs, app, jew);
+        });
+        return awaitNativeResult(started);
+    }
+
+    private static boolean hasActiveGuidance(Object jdb) throws ReflectiveOperationException {
+        if (jdb == null) return false;
+        Object state = resolveField(jdb.getClass(), BridgeSymbols.get("jdb.navState", "c")).get(jdb);
+        String status = mapNavStatus(String.valueOf(state), false);
+        return "ACTIVE".equals(status) || "APPROACHING".equals(status);
+    }
+
+    private static boolean awaitNativeResult(Object result) throws Exception {
+        if (!(result instanceof Future<?>)) return false;
+        return !Boolean.FALSE.equals(((Future<?>) result).get(DIRECTIONS_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+    }
+
+    private Object createIkq(Application app, double lat, double lon, String name, String placeId) {
+        if (app == null) return null;
+        try {
+            ClassLoader cl = app.getClassLoader();
+            Class<?> ikqClass = cl.loadClass("ikq");
+            if (placeId != null && !placeId.isEmpty() && placeId.contains(":")) {
+                try {
+                    Class<?> ugzClass = cl.loadClass("ugz");
+                    Method parseUgz = null;
+                    for (Method m : ugzClass.getMethods()) {
+                        if (m.getParameterTypes().length == 1
+                                && m.getParameterTypes()[0] == String.class
+                                && m.getReturnType() == ugzClass) {
+                            parseUgz = m;
+                            break;
+                        }
+                    }
+                    if (parseUgz != null) {
+                        Object ugz = parseUgz.invoke(null, placeId);
+                        if (ugz != null) {
+                            Method fromUgz = resolveMethod(ikqClass, "c", ugzClass, String.class);
+                            Object ikq = fromUgz.invoke(null, ugz, name != null ? name : "");
+                            if (ikq != null) return ikq;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (GlMapBridgeService.isValidWgs84(lat, lon)) {
+                Class<?> uhgClass = cl.loadClass("uhg");
+                Constructor<?> uhgCtor = uhgClass.getDeclaredConstructor(double.class, double.class);
+                uhgCtor.setAccessible(true);
+                Object uhg = uhgCtor.newInstance(lat, lon);
+                Method fromLatLng = resolveMethod(ikqClass, "e", uhgClass);
+                Object ikq = fromLatLng.invoke(null, uhg);
+                if (ikq != null && name != null && !name.isEmpty()) {
+                    try {
+                        resolveField(ikqClass, "b").set(ikq, name);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return ikq;
+            }
+        } catch (Throwable t) {
+            logDiag("createIkq failed: " + t.getClass().getSimpleName());
+        }
+        return null;
+    }
+
+    private static Object buildOtr(ClassLoader cl, String query) {
+        try {
+            Class<?> otrClass = cl.loadClass("otr");
+            Object otq = resolveMethod(otrClass, "a").invoke(null);
+            if (otq == null) return null;
+            Class<?> otqClass = otq.getClass();
+            resolveField(otqClass, "b").set(otq, query);
+            resolveMethod(otqClass, "c", String.class).invoke(otq, query);
+            try {
+                Class<?> akpsClass = cl.loadClass("akps");
+                Object hA = resolveField(akpsClass, "hA").get(null);
+                resolveField(otqClass, "h").set(otq, hA);
+            } catch (Throwable ignored) {
+            }
+            return resolveMethod(otqClass, "a").invoke(otq);
+        } catch (Throwable t) {
+            logDiag("buildOtr failed: " + t.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private static Object getTopOverlay(Object frw) {
+        try {
+            Object ikx = resolveField(frw.getClass(), BridgeSymbols.get("frw.ikx", "r")).get(frw);
+            Object mgx = ikx != null ? resolveField(ikx.getClass(), BridgeSymbols.get("ikx.overlayStack", "D")).get(ikx) : null;
+            return mgx != null ? resolveMethod(mgx.getClass(), "a").invoke(mgx) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object getActiveSearchOverlay(Object frw) {
+        try {
+            Object gan = resolveField(frw.getClass(), BridgeSymbols.get("frw.gan", "j")).get(frw);
+            if (gan != null) {
+                Object pgd = resolveMethod(gan.getClass(), "m").invoke(gan);
+                Object cand = pgd != null ? resolveOptionalFieldValue(pgd, "a") : null;
+                if (cand != null && "jgo".equals(cand.getClass().getSimpleName())) {
+                    return cand;
+                }
+            }
+            Object top = getTopOverlay(frw);
+            if (top != null && "jgo".equals(top.getClass().getSimpleName())) {
+                return top;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object extractIkqFromPlaceOverlay(Object top) {
+        String simple = top.getClass().getSimpleName();
+        try {
+            if ("kfv".equals(simple)) {
+                Object kah = resolveField(top.getClass(), "o").get(top);
+                Object flow = kah != null ? resolveMethod(kah.getClass(), "c").invoke(kah) : null;
+                Object ikj = flow != null ? resolveMethod(flow.getClass(), "d").invoke(flow) : null;
+                return ikj != null ? resolveMethod(ikj.getClass(), "e").invoke(ikj) : null;
+            }
+            if ("kdo".equals(simple)) {
+                return resolveField(top.getClass(), "l").get(top);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static BridgeStateStore.PlaceSnapshot buildPlaceSnapshotFromIkq(Object ikq, long nowMs) {
+        try {
+            Object fnv = resolveOptionalFieldValue(ikq, "d");
+            String name = asTrimmedString(resolveOptionalFieldValue(ikq, "b"));
+            String address = asTrimmedString(resolveOptionalFieldValue(ikq, "c"));
+            double lat = 0.0;
+            double lon = 0.0;
+            Object uhg = invokeNoArgSafely(ikq, "j");
+            if (uhg != null) {
+                lat = readDoubleField(uhg, "a", 0.0);
+                lon = readDoubleField(uhg, "b", 0.0);
+            }
+
+            String placeId = "";
+            String phone = "";
+            int openNow = -1;
+            String hoursSummary = "";
+            float rating = -1f;
+            int reviewCount = -1;
+            int evTotal = -1;
+            int evAvail = -1;
+            int evMaxKw = -1;
+            String[] evSummaries = new String[0];
+
+            if (fnv != null) {
+                if (name.isEmpty()) {
+                    name = extractFnvName(fnv);
+                }
+                if (address.isEmpty()) {
+                    address = extractFnvAddress(fnv);
+                }
+                placeId = extractFnvPlaceId(fnv);
+                phone = extractFnvPhone(fnv);
+                HoursInfo hours = extractFnvHours(fnv);
+                openNow = hours.openNow;
+                hoursSummary = hours.summary;
+                rating = extractFnvRating(fnv);
+                reviewCount = extractFnvReviewCount(fnv);
+                EvPortInfo ev = extractFnvEvPorts(fnv);
+                evTotal = ev.total;
+                evAvail = ev.available;
+                evMaxKw = ev.maxKw;
+                evSummaries = ev.summaries;
+            }
+
+            return new BridgeStateStore.PlaceSnapshot(
+                    true,
+                    placeId,
+                    name,
+                    address,
+                    "",
+                    lat,
+                    lon,
+                    phone,
+                    openNow,
+                    hoursSummary,
+                    rating,
+                    reviewCount,
+                    -1,
+                    -1,
+                    evTotal,
+                    evAvail,
+                    evMaxKw,
+                    evSummaries,
+                    nowMs
+            );
+        } catch (Throwable ignored) {
+            return BridgeStateStore.PlaceSnapshot.hidden(nowMs);
+        }
+    }
+
+    private static BridgeStateStore.SearchUiItem extractSearchItemFromJkr(
+            Object jkr,
+            BridgeStateStore.NavSnapshot navSnap
+    ) {
+        try {
+            Object ikq = invokeNoArgSafely(jkr, "g");
+            Object xnq = invokeNoArgSafely(jkr, "q");
+            if (ikq == null) return null;
+
+            Object uhg = invokeNoArgSafely(ikq, "j");
+            if (uhg == null) return null;
+            double lat = readDoubleField(uhg, "a", Double.NaN);
+            double lon = readDoubleField(uhg, "b", Double.NaN);
+            if (!GlMapBridgeService.isValidWgs84(lat, lon)) return null;
+
+            String name = asTrimmedString(resolveOptionalFieldValue(ikq, "b"));
+            String addr = asTrimmedString(resolveOptionalFieldValue(ikq, "c"));
+            int xnqDetourSec = -1;
+            if (xnq != null) {
+                if (name.isEmpty()) name = asTrimmedString(invokeNoArgSafely(xnq, "l"));
+                if (addr.isEmpty()) addr = asTrimmedString(invokeNoArgSafely(xnq, "m"));
+                xnqDetourSec = readDurationSeconds(invokeNoArgSafely(xnq, "j"), -1);
+            }
+            int distM = (navSnap != null && GlMapBridgeService.isValidWgs84(navSnap.currentLat, navSnap.currentLon))
+                    ? (int) Math.round(PolylineUtils.haversineMeters(navSnap.currentLat, navSnap.currentLon, lat, lon))
+                    : -1;
+            Object fnv = resolveOptionalFieldValue(ikq, "d");
+            return buildSearchUiItemFromFnv(fnv, name, addr, lat, lon, distM, xnqDetourSec);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Shared rich Placemark (fnv) extractor used by both Path A++ SAR and Native Search List (jgo).
+     */
+    static BridgeStateStore.SearchUiItem buildSearchUiItemFromFnv(
+            Object fnv,
+            String fallbackName,
+            String fallbackAddress,
+            double lat,
+            double lon,
+            int distanceM,
+            int fallbackDetourSec
+    ) {
+        String name = fallbackName != null ? fallbackName : "";
+        String address = fallbackAddress != null ? fallbackAddress : "";
+        String placeId = "";
+        String phone = "";
+        float rating = -1f;
+        int openNow = -1;
+        int detourSec = fallbackDetourSec;
+        boolean isEv = false;
+        int evMaxKw = -1;
+        int evAvail = -1;
+
+        if (fnv != null) {
+            if (name.isEmpty()) name = extractFnvName(fnv);
+            if (address.isEmpty()) address = extractFnvAddress(fnv);
+            placeId = extractFnvPlaceId(fnv);
+            phone = extractFnvPhone(fnv);
+            rating = extractFnvRating(fnv);
+            HoursInfo h = extractFnvHours(fnv);
+            openNow = h.openNow;
+
+            if (detourSec < 0) {
+                Object hasDetour = invokeNoArgSafely(fnv, "Z");
+                if (Boolean.TRUE.equals(hasDetour)) {
+                    detourSec = readDurationSeconds(invokeNoArgSafely(fnv, "D"), -1);
+                }
+            }
+            EvPortInfo ev = extractFnvEvPorts(fnv);
+            if (ev.total > 0 || ev.maxKw > 0) {
+                isEv = true;
+                evMaxKw = ev.maxKw;
+                evAvail = ev.available;
+            }
+        }
+        String detourSource = detourSec >= 0 ? "MAPS_NATIVE" : "";
+        return new BridgeStateStore.SearchUiItem(
+                placeId,
+                name,
+                address,
+                lat,
+                lon,
+                distanceM,
+                -1,
+                -1,
+                detourSec,
+                true,
+                detourSource,
+                rating,
+                openNow,
+                isEv,
+                evMaxKw,
+                evAvail,
+                phone
+        );
+    }
+
+    private static String extractFnvName(Object fnv) {
+        try {
+            Method q = fnv.getClass().getMethod("Q", boolean.class);
+            String s = asTrimmedString(q.invoke(fnv, Boolean.TRUE));
+            if (!s.isEmpty()) return s;
+        } catch (Throwable ignored) {
+        }
+        String g = asTrimmedString(invokeNoArgSafely(fnv, "G"));
+        if (!g.isEmpty()) return g;
+        return asTrimmedString(invokeNoArgSafely(fnv, "R"));
+    }
+
+    private static String extractFnvAddress(Object fnv) {
+        String s = asTrimmedString(invokeNoArgSafely(fnv, "S"));
+        if (!s.isEmpty()) return s;
+        return asTrimmedString(invokeNoArgSafely(fnv, "T"));
+    }
+
+    private static String extractFnvPlaceId(Object fnv) {
+        Object ugz = invokeNoArgSafely(fnv, "i");
+        if (ugz == null) return "";
+        return asTrimmedString(invokeNoArgSafely(ugz, "m"));
+    }
+
+    private static String extractFnvPhone(Object fnv) {
+        // 1. Prefer E.164 phone from fnv.z().c (aera list where aeqz.d == 3 and starts with '+')
+        try {
+            Object zObj = invokeNoArgSafely(fnv, "z");
+            Object listObj = zObj != null ? resolveOptionalFieldValue(zObj, "c") : null;
+            if (listObj instanceof List<?>) {
+                String fallbackE = "";
+                for (Object aera : (List<?>) listObj) {
+                    if (aera == null) continue;
+                    String eStr = asTrimmedString(resolveOptionalFieldValue(aera, "e"));
+                    if (fallbackE.isEmpty() && !eStr.isEmpty()) {
+                        fallbackE = eStr;
+                    }
+                    Object dList = resolveOptionalFieldValue(aera, "d");
+                    if (dList instanceof List<?>) {
+                        for (Object aeqz : (List<?>) dList) {
+                            if (aeqz == null) continue;
+                            int type = readIntField(aeqz, "d", -1);
+                            String num = asTrimmedString(resolveOptionalFieldValue(aeqz, "c"));
+                            if (type == 3 && num.startsWith("+")) {
+                                try {
+                                    return PhoneNumberUtils.stripSeparators(num);
+                                } catch (Throwable ignored) {
+                                    return num.replaceAll("[\\s\\-()]", "");
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!fallbackE.isEmpty()) return fallbackE;
+            }
+        } catch (Throwable ignored) {
+        }
+        // 2. Fallback display phone fnv.N()
+        return asTrimmedString(invokeNoArgSafely(fnv, "N"));
+    }
+
+    private static final class HoursInfo {
+        final int openNow;
+        final String summary;
+
+        HoursInfo(int openNow, String summary) {
+            this.openNow = openNow;
+            this.summary = summary != null ? summary : "";
+        }
+    }
+
+    private static HoursInfo extractFnvHours(Object fnv) {
+        try {
+            Object ajlt = invokeNoArgSafely(fnv, "y");
+            if (ajlt == null) return new HoursInfo(-1, "");
+            Object ajlw = resolveOptionalFieldValue(ajlt, "c");
+            if (ajlw == null) {
+                ajlw = resolveOptionalFieldValue(ajlt, "d");
+            }
+            if (ajlw == null) return new HoursInfo(-1, "");
+            String text = asTrimmedString(resolveOptionalFieldValue(ajlw, "b"));
+            int statusEnum = readIntField(ajlw, "c", -1);
+            int openNow = -1;
+            if (statusEnum == 1 || statusEnum == 2) {
+                openNow = 1;
+            } else if (statusEnum == 3 || statusEnum == 4) {
+                openNow = 0;
+            }
+            return new HoursInfo(openNow, text);
+        } catch (Throwable ignored) {
+            return new HoursInfo(-1, "");
+        }
+    }
+
+    private static float extractFnvRating(Object fnv) {
+        try {
+            Object val = invokeNoArgSafely(fnv, "a");
+            if (val instanceof Float) {
+                float f = (Float) val;
+                return (!Float.isNaN(f) && f > 0f && f <= 5f) ? f : -1f;
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1f;
+    }
+
+    private static int extractFnvReviewCount(Object fnv) {
+        try {
+            Object val = invokeNoArgSafely(fnv, "b");
+            if (val instanceof Integer) {
+                int c = (Integer) val;
+                return c >= 0 ? c : -1;
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static final class EvPortInfo {
+        final int total;
+        final int available;
+        final int maxKw;
+        final String[] summaries;
+
+        EvPortInfo(int total, int available, int maxKw, String[] summaries) {
+            this.total = total;
+            this.available = available;
+            this.maxKw = maxKw;
+            this.summaries = summaries != null ? summaries : new String[0];
+        }
+    }
+
+    private static EvPortInfo extractFnvEvPorts(Object fnv) {
+        try {
+            Object airc = invokeNoArgSafely(fnv, "t");
+            if (airc == null) return new EvPortInfo(-1, -1, -1, new String[0]);
+            Object dList = resolveOptionalFieldValue(airc, "d");
+            if (!(dList instanceof List<?>) || ((List<?>) dList).isEmpty()) {
+                return new EvPortInfo(-1, -1, -1, new String[0]);
+            }
+            Object aiuw = ((List<?>) dList).get(0);
+            Object cList = aiuw != null ? resolveOptionalFieldValue(aiuw, "c") : null;
+            if (!(cList instanceof List<?>) || ((List<?>) cList).isEmpty()) {
+                return new EvPortInfo(-1, -1, -1, new String[0]);
+            }
+
+            ClassLoader cl = fnv.getClass().getClassLoader();
+            Method mpvHz = null;
+            try {
+                Class<?> mpvClass = cl.loadClass("mpv");
+                Class<?> aiquClass = cl.loadClass("aiqu");
+                Class<?> nbmClass = cl.loadClass("nbm");
+                mpvHz = resolveMethod(mpvClass, "hz", aiquClass, nbmClass);
+            } catch (Throwable ignored) {
+            }
+
+            int total = 0;
+            int avail = 0;
+            int maxKw = -1;
+            boolean hasAny = false;
+            List<String> summaries = new ArrayList<>();
+
+            for (Object aiqu : (List<?>) cList) {
+                if (aiqu == null) continue;
+                if (mpvHz != null) {
+                    Object kil = mpvHz.invoke(null, aiqu, null);
+                    if (kil != null) {
+                        hasAny = true;
+                        String conn = asTrimmedString(resolveOptionalFieldValue(kil, "b"));
+                        int kw = readIntField(kil, "d", -1);
+                        int tCount = readIntField(kil, "e", 0);
+                        int aCount = readIntField(kil, "f", 0);
+                        total += Math.max(0, tCount);
+                        avail += Math.max(0, aCount);
+                        if (kw > maxKw) maxKw = kw;
+                        StringBuilder sb = new StringBuilder();
+                        sb.append(conn.isEmpty() ? "EV" : conn);
+                        if (kw > 0) sb.append(" ").append(kw).append("kW");
+                        if (tCount > 0) sb.append(" (").append(aCount).append("/").append(tCount).append(")");
+                        summaries.add(sb.toString());
+                    }
+                }
+            }
+            if (!hasAny) return new EvPortInfo(-1, -1, -1, new String[0]);
+            return new EvPortInfo(total, avail, maxKw, summaries.toArray(new String[0]));
+        } catch (Throwable ignored) {
+            return new EvPortInfo(-1, -1, -1, new String[0]);
+        }
+    }
+
+    private static List<PolylineUtils.LatLon> extractRemainingPolyline(Object wjl) {
+        try {
+            Method fMethod = resolveMethod(wjl.getClass(), "f", float.class);
+            Object uib = fMethod.invoke(wjl, -1.0f);
+            if (uib == null) return Collections.emptyList();
+            int count = readIntMethod(uib, "a", 0);
+            if (count <= 0) return Collections.emptyList();
+            Method getVertex = resolveMethod(uib.getClass(), "b", int.class);
+            // Sample directly if very dense so we don't allocate thousands of temporary objects
+            int step = Math.max(1, count / PolylineUtils.MAX_ENCODED_POINTS);
+            List<PolylineUtils.LatLon> pts = new ArrayList<>(Math.min(count, PolylineUtils.MAX_ENCODED_POINTS + 2));
+            for (int i = 0; i < count; i += step) {
+                Object uhn = getVertex.invoke(uib, i);
+                PolylineUtils.LatLon ll = extractUhnLatLon(uhn);
+                if (ll != null) pts.add(ll);
+            }
+            if ((count - 1) % step != 0) {
+                Object lastUhn = getVertex.invoke(uib, count - 1);
+                PolylineUtils.LatLon ll = extractUhnLatLon(lastUhn);
+                if (ll != null) pts.add(ll);
+            }
+            return pts;
+        } catch (Throwable ignored) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static PolylineUtils.LatLon extractUhnLatLon(Object uhn) {
+        if (uhn == null) return null;
+        try {
+            Object latObj = invokeNoArgSafely(uhn, "b");
+            Object lonObj = invokeNoArgSafely(uhn, "d");
+            if (latObj instanceof Double && lonObj instanceof Double) {
+                double lat = (Double) latObj;
+                double lon = (Double) lonObj;
+                if (GlMapBridgeService.isValidWgs84(lat, lon)) {
+                    return new PolylineUtils.LatLon(lat, lon);
+                }
+            }
+            // Fallback static conversion from raw Mercator ints uhn.a / uhn.b
+            int rawA = readIntField(uhn, "a", 0);
+            int rawB = readIntField(uhn, "b", 0);
+            Method cM = resolveMethod(uhn.getClass(), "c", int.class);
+            Method eM = resolveMethod(uhn.getClass(), "e", int.class);
+            double lat = (Double) cM.invoke(null, rawB);
+            double lon = (Double) eM.invoke(null, rawA);
+            if (GlMapBridgeService.isValidWgs84(lat, lon)) {
+                return new PolylineUtils.LatLon(lat, lon);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static float readZoomLevelUnsafe(Object ikx) {
+        try {
+            Object iif = ikx != null ? resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.mapButtons", "k")) : null;
+            Object ija = iif != null ? resolveOptionalFieldValue(iif, "b") : null;
+            Object val = ija != null ? invokeNoArgSafely(ija, "a") : null;
+            if (val instanceof Float) return (Float) val;
+        } catch (Throwable ignored) {
+        }
+        return -1f;
+    }
+
+    private static final class WaypointDetail {
+        final String name;
+        final String query;
+        final double lat;
+        final double lon;
+
+        WaypointDetail(String name, String query, double lat, double lon) {
+            this.name = name != null ? name : "";
+            this.query = query != null ? query : "";
+            this.lat = lat;
+            this.lon = lon;
+        }
+    }
+
+    private static List<WaypointDetail> extractWaypointDetails(Object rawList) {
+        if (!(rawList instanceof List<?>)) return Collections.emptyList();
+        List<?> items = (List<?>) rawList;
+        List<WaypointDetail> out = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (item == null) continue;
+            try {
+                Object uhg = invokeNoArgSafely(item, "j");
+                if (uhg == null) continue;
+                double lat = readDoubleField(uhg, "a", Double.NaN);
+                double lon = readDoubleField(uhg, "b", Double.NaN);
+                if (!GlMapBridgeService.isValidWgs84(lat, lon)) continue;
+                String title = asTrimmedString(resolveOptionalFieldValue(item, "b"));
+                String subtitle = asTrimmedString(resolveOptionalFieldValue(item, "c"));
+                String query = asTrimmedString(resolveOptionalFieldValue(item, "a"));
+                String effectiveName = !title.isEmpty() ? title : (!subtitle.isEmpty() ? subtitle : query);
+                out.add(new WaypointDetail(effectiveName, query, lat, lon));
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static String extractRouteId(Object nbm) {
+        if (nbm == null) return "";
+        return asTrimmedString(resolveOptionalFieldValue(nbm, "ad"));
+    }
+
+    private static String extractRouteSummary(Object nbm) {
+        if (nbm == null) return "";
+        String s = asTrimmedString(resolveOptionalFieldValue(nbm, "u"));
+        if (!s.isEmpty()) return s;
+        s = asTrimmedString(resolveOptionalFieldValue(nbm, "v"));
+        if (!s.isEmpty()) return s;
+        return asTrimmedString(resolveOptionalFieldValue(nbm, "o"));
+    }
+
+    private static String mapNavStatus(String rawState, boolean isRerouting) {
+        if ("FreeNav".equals(rawState)) return "IDLE";
+        if ("ReachedDestination".equals(rawState)) return "ENDED";
+        if ("ApproachingDestination".equals(rawState)) return isRerouting ? "REROUTING" : "APPROACHING";
+        if ("ActiveGuidance".equals(rawState)
+                || "PassedDestination".equals(rawState)
+                || "TooFarAwayFromDestination".equals(rawState)) {
+            return isRerouting ? "REROUTING" : "ACTIVE";
+        }
+        return "IDLE";
+    }
+
+    private static String mapXluToMode(Object xlu) {
+        if (xlu == null) return "UNKNOWN";
+        String n = xlu.toString();
+        if ("UNMUTED".equals(n)) return "UNMUTED";
+        if ("MINIMAL".equals(n)) return "ALERTS_ONLY";
+        if ("MUTED".equals(n)) return "MUTED";
+        return "UNKNOWN";
+    }
+
+    private static Object getFkt(Application app) {
+        Object cached = cachedFkt;
+        if (cached != null) return cached;
+        if (app == null) return null;
+        try {
+            Method getAlnf = resolveMethod(app.getClass(), BridgeSymbols.get("app.getAlnf", "l"));
+            Object alnf = getAlnf.invoke(app);
+            Method getFkt = resolveMethod(alnf.getClass(), BridgeSymbols.get("alnf.getFkt", "kZ"));
+            Object fkt = getFkt.invoke(alnf);
+            cachedFkt = fkt;
+            return fkt;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object getSingleton(Application app, Object fkt, String fieldName) {
+        if (app == null || fkt == null || fieldName == null) return null;
+        try {
+            Object provider = resolveField(fkt.getClass(), fieldName).get(fkt);
+            if (provider == null) return null;
+            Method getM = resolveMethod(provider.getClass(), BridgeSymbols.get("aoaq.get", "b"));
+            return getM.invoke(provider);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static <T> T runOnMainThread(final Callable<T> task) throws Exception {
+        Looper mainLooper = Looper.getMainLooper();
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            return task.call();
+        }
+        Handler handler = new Handler(mainLooper);
+        FutureTask<T> pending = new FutureTask<>(task);
+        if (!handler.post(pending)) {
+            throw new IllegalStateException("Main handler post rejected");
+        }
+        try {
+            return pending.get(MAIN_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException | InterruptedException e) {
+            handler.removeCallbacks(pending);
+            pending.cancel(false);
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw e;
+        }
+    }
+
+    private static Object findEnumConstant(Class<?> enumClass, String name) {
+        if (enumClass == null || name == null) return null;
+        try {
+            Method valuesM = enumClass.getMethod("values");
+            Object[] constants = (Object[]) valuesM.invoke(null);
+            if (constants != null) {
+                for (Object c : constants) {
+                    if (c instanceof Enum<?> && name.equals(((Enum<?>) c).name())) {
+                        return c;
+                    }
+                    if (c != null && name.equals(c.toString())) {
+                        return c;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return resolveField(enumClass, name).get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object resolveOptionalFieldValue(Object target, String fieldName) {
+        if (target == null || fieldName == null) return null;
+        try {
+            return resolveField(target.getClass(), fieldName).get(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object invokeNoArgSafely(Object target, String methodName) {
+        if (target == null || methodName == null) return null;
+        try {
+            return resolveMethod(target.getClass(), methodName).invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int readIntegerField(Object target, String fieldName, int def) {
+        Object val = resolveOptionalFieldValue(target, fieldName);
+        return val instanceof Integer ? (Integer) val : def;
+    }
+
+    private static int readIntField(Object target, String fieldName, int def) {
+        try {
+            return resolveField(target.getClass(), fieldName).getInt(target);
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    private static double readDoubleField(Object target, String fieldName, double def) {
+        try {
+            return resolveField(target.getClass(), fieldName).getDouble(target);
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    private static int readIntMethod(Object target, String methodName, int def) {
+        Object val = invokeNoArgSafely(target, methodName);
+        return val instanceof Integer ? (Integer) val : def;
+    }
+
+    private static int readDurationSecondsField(Object target, String fieldName, int def) {
+        return readDurationSeconds(resolveOptionalFieldValue(target, fieldName), def);
+    }
+
+    private static int readDurationSeconds(Object durationObj, int def) {
+        if (durationObj == null) return def;
+        Object sec = invokeNoArgSafely(durationObj, "getSeconds");
+        if (sec instanceof Long) {
+            long s = (Long) sec;
+            if (s < 0) return def;
+            return s > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) s;
+        }
+        return def;
+    }
+
+    private static String asTrimmedString(Object value) {
+        return value instanceof String ? ((String) value).trim() : "";
+    }
+
+    private static Field resolveField(Class<?> cls, String name) throws NoSuchFieldException {
+        Class<?> cur = cls;
+        while (cur != null) {
+            try {
+                Field f = cur.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(cls.getName() + "." + name);
+    }
+
+    private static Method resolveMethod(Class<?> cls, String name, Class<?>... params) throws NoSuchMethodException {
+        Class<?> cur = cls;
+        while (cur != null) {
+            try {
+                Method m = cur.getDeclaredMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        throw new NoSuchMethodException(cls.getName() + "." + name);
+    }
+
+    private static void logDiag(String message) {
+        try {
+            Log.d(TAG, message);
+        } catch (Throwable ignored) {
+        }
+    }
+}

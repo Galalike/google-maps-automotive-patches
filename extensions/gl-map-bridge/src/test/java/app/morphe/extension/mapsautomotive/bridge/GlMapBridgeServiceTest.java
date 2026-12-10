@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import android.os.Bundle;
 import android.os.IBinder;
 
 import com.gl.mapbridge.IGlMapBridgeCallback;
@@ -443,6 +444,29 @@ public class GlMapBridgeServiceTest {
                 String[] wpNames,
                 double[] wpLats,
                 double[] wpLons
+        ) {
+        }
+
+        @Override
+        public void onBridgeEvent(
+                int protocolVersion,
+                String sessionNonce,
+                long sessionEpoch,
+                long sequence,
+                String topic,
+                Bundle payload
+        ) {
+        }
+
+        @Override
+        public void onCommandResult(
+                int protocolVersion,
+                String sessionNonce,
+                long commandId,
+                String command,
+                String status,
+                String reasonCode,
+                Bundle result
         ) {
         }
 
