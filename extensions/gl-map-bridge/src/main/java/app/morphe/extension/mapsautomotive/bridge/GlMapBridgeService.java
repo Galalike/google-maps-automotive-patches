@@ -228,8 +228,9 @@ public final class GlMapBridgeService extends Service {
             List<PlacePoint> places = extractPlaces(rawList);
 
             publishNavigationState(navStateName, routeId, isRerouting, places);
-        } catch (Throwable ignored) {
-            // Never propagate hook errors into Maps.
+        } catch (Throwable t) {
+            // Never propagate hook errors into Maps; report non-fatal with rate-limit.
+            GlMapsCrashReporter.reportNonFatal("routeSync", t);
         }
     }
 
@@ -320,6 +321,7 @@ public final class GlMapBridgeService extends Service {
             targetSession = activeSession;
         }
 
+        GlMapsCrashReporter.recordAction("routeSync");
         if (targetSession != null) {
             dispatchDestinationAsync(targetSession, emitted);
         }
@@ -356,7 +358,8 @@ public final class GlMapBridgeService extends Service {
     static boolean setAvoidTollsForSession(Application app, boolean avoidTolls) {
         try {
             return routeOptionsBackend.setAvoidTolls(app, avoidTolls);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            GlMapsCrashReporter.reportNonFatal("setAvoidTolls", t);
             return false;
         }
     }
@@ -461,7 +464,8 @@ public final class GlMapBridgeService extends Service {
                 if (task.cancelled && handle != null) {
                     cancelHandleSafely(handle);
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                GlMapsCrashReporter.reportNonFatal("searchPlaces", t);
                 boolean shouldEmit = false;
                 ScheduledFuture<?> timeout = null;
                 synchronized (STATE_LOCK) {
@@ -703,6 +707,7 @@ public final class GlMapBridgeService extends Service {
         public Bundle handshake(int clientVersion, String nonce, IGlMapBridgeCallback callback)
                 throws RemoteException {
             int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("handshake");
             if (clientVersion != VERSION) return handshakeReply("UNSUPPORTED_VERSION", null);
             if (nonce == null || nonce.isEmpty() || nonce.length() > 128 || callback == null) {
                 throw new IllegalArgumentException("Invalid bridge session");
@@ -726,6 +731,7 @@ public final class GlMapBridgeService extends Service {
         @Override
         public void requestSearch(int version, String nonce, long requestId, String query, int limit) {
             int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("searchPlaces");
             Session current;
             synchronized (STATE_LOCK) {
                 current = requireSessionLocked(uid, nonce);
@@ -736,6 +742,7 @@ public final class GlMapBridgeService extends Service {
         @Override
         public void cancelSearch(String nonce, long requestId) {
             int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("cancelSearch");
             Session current;
             synchronized (STATE_LOCK) {
                 current = requireSessionLocked(uid, nonce);
@@ -746,6 +753,7 @@ public final class GlMapBridgeService extends Service {
         @Override
         public void unregisterCallback(String nonce, IGlMapBridgeCallback callback) {
             int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("unregisterCallback");
             MapsSearchEngine.SearchHandle cancelledSearch;
             synchronized (STATE_LOCK) {
                 Session current = requireSessionLocked(uid, nonce);
@@ -760,12 +768,19 @@ public final class GlMapBridgeService extends Service {
         @Override
         public boolean setAvoidTolls(String nonce, boolean avoidTolls) {
             int uid = verifyCaller();
+            GlMapsCrashReporter.recordAction("setAvoidTolls");
             synchronized (STATE_LOCK) {
                 requireSessionLocked(uid, nonce);
             }
             return setAvoidTollsForSession(getApplication(), avoidTolls);
         }
     };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        GlMapsCrashReporter.install(this);
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
