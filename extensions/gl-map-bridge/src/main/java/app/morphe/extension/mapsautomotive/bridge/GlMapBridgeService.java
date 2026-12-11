@@ -363,6 +363,40 @@ public final class GlMapBridgeService extends Service {
         }
     }
 
+    /**
+     * Hook target invoked on {@code mgx.r(mht, ibl)} for overlay stack PUSH/POP/SHOW/HIDE events.
+     * Never throws.
+     */
+    public static void onOverlayStackChanged(Object mgx, Object mht, Object ibl) {
+        if (mgx == null || mht == null || ibl == null) return;
+        try {
+            if (!hasActiveV2Session()) return;
+            runtimeBridge.handleOverlayStackChanged(mgx, mht, ibl);
+        } catch (Throwable t) {
+            GlMapsCrashReporter.reportNonFatal("overlayStackHook", t);
+        }
+    }
+
+    /**
+     * Hook target invoked at the end of {@code jgo.n(jgx)} when visible search results finish updating.
+     * Never throws.
+     */
+    public static void onSearchResultsUpdated(Object jgo) {
+        if (jgo == null) return;
+        try {
+            if (!hasActiveV2Session() && !runtimeBridge.hasPendingUiSearch()) return;
+            runtimeBridge.handleSearchResultsUpdated(jgo);
+        } catch (Throwable t) {
+            GlMapsCrashReporter.reportNonFatal("searchResultsHook", t);
+        }
+    }
+
+    static boolean hasActiveV2Session() {
+        synchronized (STATE_LOCK) {
+            return activeSession != null && activeSession.protocolVersion >= 2;
+        }
+    }
+
     static DestinationSnapshot publishNavigationState(
             String navStateName,
             String routeId,
@@ -456,8 +490,22 @@ public final class GlMapBridgeService extends Service {
         return emitted;
     }
 
+    interface BridgeEventObserverForTest {
+        void onBridgeEventEmitted(String topic, Bundle payload);
+    }
+
+    private static volatile BridgeEventObserverForTest testEventObserver;
+
     static void emitBridgeEvent(final String topic, final Bundle payload) {
-        if (topic == null || payload == null) return;
+        if (topic == null) return;
+        final BridgeEventObserverForTest observer = testEventObserver;
+        if (observer != null) {
+            try {
+                observer.onBridgeEventEmitted(topic, payload);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (payload == null) return;
         final Session targetSession;
         synchronized (STATE_LOCK) {
             targetSession = activeSession;
@@ -535,6 +583,10 @@ public final class GlMapBridgeService extends Service {
         return STATE_STORE;
     }
 
+    static MapsRuntimeBridge getRuntimeBridgeForTest() {
+        return runtimeBridge;
+    }
+
     static void resetStateForTest() {
         MapsSearchEngine.SearchHandle toCancel;
         synchronized (STATE_LOCK) {
@@ -549,6 +601,7 @@ public final class GlMapBridgeService extends Service {
         BridgeSymbols.resetForTest();
         CAPABILITY_REGISTRY.refreshFromSymbols();
         STATE_STORE.reset();
+        testEventObserver = null;
         MapsRuntimeBridge.resetStaticForTest();
         searchBackend = new MapsSearchEngine.ReflectionBackend();
         routeOptionsBackend = new MapsRouteOptionsController.ReflectionBackend();
@@ -578,6 +631,10 @@ public final class GlMapBridgeService extends Service {
         synchronized (STATE_LOCK) {
             activeSession = session;
         }
+    }
+
+    static void setBridgeEventObserverForTest(BridgeEventObserverForTest observer) {
+        testEventObserver = observer;
     }
 
     static boolean setAvoidTollsForSession(Application app, boolean avoidTolls) {

@@ -8,6 +8,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
+import android.os.Bundle;
+import android.os.IBinder;
 
 import com.gl.mapbridge.IGlMapBridgeCallback;
 import com.gl.mapbridge.IGlMapBridgeService;
@@ -25,6 +27,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -154,7 +159,7 @@ public class GlMapBridgeV2Test {
 
         BridgeStateStore.PlaceSnapshot place = new BridgeStateStore.PlaceSnapshot(
                 true, "0x30e299:0x1234", "7-Eleven สุขุมวิท", "123 ถ.สุขุมวิท", "Convenience store",
-                13.7367, 100.5605, "+6621234567", 1, "เปิด 24 ชั่วโมง", 4.5f, 128,
+                13.7367, 100.5605, "+6621234567", 1, "เปิด 24 ชั่วโมง", 4.5f, 128, "฿",
                 320, 45, 4, 2, 120, new String[]{"CCS2 120kW (2/4)"}, 12345L
         );
         MapBundleWriter plW = new MapBundleWriter();
@@ -163,6 +168,8 @@ public class GlMapBridgeV2Test {
         assertEquals("+6621234567", plW.map.get("phone"));
         assertEquals("เปิด 24 ชั่วโมง", plW.map.get("hoursSummary"));
         assertEquals(4.5f, plW.map.get("rating"));
+        assertEquals(128, plW.map.get("reviewCount"));
+        assertEquals("฿", plW.map.get("price"));
         assertEquals(2, plW.map.get("evAvailableStalls"));
     }
 
@@ -595,6 +602,428 @@ public class GlMapBridgeV2Test {
         @Override
         public boolean isActivityReady() {
             return activityReady;
+        }
+    }
+
+    // ---- 6. Search UI Metadata (reviewCount/price/phone), Push Hooks & OPEN_NATIVE_SEARCH Wait ----
+
+    @Test
+    public void searchUiSnapshotPopulatesReviewCountsPricesAndPhonesAndPreservesOnFilter() {
+        List<PolylineUtils.LatLon> route = Arrays.asList(
+                new PolylineUtils.LatLon(13.7000, 100.5000),
+                new PolylineUtils.LatLon(13.7300, 100.5000)
+        );
+        BridgeStateStore.SearchUiItem item = new BridgeStateStore.SearchUiItem(
+                "0x1:0x2", "ร้านส้มตำ", "ถ.สุขุมวิท", 13.7100, 100.5010,
+                1100, -1, -1, 40, true, "", 4.6f, 1, false, -1, -1,
+                "+6629998888", 412, "฿฿"
+        );
+        List<BridgeStateStore.SearchUiItem> filtered = BridgeStateStore.enrichAndFilterAlongRoute(
+                Collections.singletonList(item), route, true, 500, 120
+        );
+        assertEquals(1, filtered.size());
+        assertEquals(412, filtered.get(0).reviewCount);
+        assertEquals("฿฿", filtered.get(0).price);
+        assertEquals("+6629998888", filtered.get(0).phone);
+
+        BridgeStateStore.SearchUiSnapshot snap = new BridgeStateStore.SearchUiSnapshot(
+                true, 3L, "ร้านอาหาร", true, filtered, 9999L
+        );
+        MapBundleWriter w = new MapBundleWriter();
+        snap.populate(w);
+        assertArrayEquals(new int[]{412}, (int[]) w.map.get("reviewCounts"));
+        assertArrayEquals(new String[]{"฿฿"}, (String[]) w.map.get("prices"));
+        assertArrayEquals(new String[]{"+6629998888"}, (String[]) w.map.get("phones"));
+        assertArrayEquals(new float[]{4.6f}, (float[]) w.map.get("ratings"), 1e-4f);
+    }
+
+    @Test
+    public void pushHooksEmitSearchUiAndPlaceEventsOnOverlayAndResultsUpdates() throws Exception {
+        enableUiCapabilities();
+        RecordingBridgeCallback cb = new RecordingBridgeCallback();
+        GlMapBridgeService.setBridgeEventObserverForTest((topic, payload) -> cb.onBridgeEvent(2, "nonce-push", 1L, 1L, topic, payload));
+        GlMapBridgeService.setActiveSessionForTest(new GlMapBridgeService.Session(1000, "nonce-push", 2, cb));
+
+        FakeFnv restaurantFnv = new FakeFnv(
+                "0xaa:0xbb", "ครัวบ้านสวน", "99 พระราม 9", 13.7500, 100.5700,
+                "+6625551234", 4.7f, 256, "฿฿"
+        );
+        FakeIkq restaurantIkq = new FakeIkq(restaurantFnv);
+        jgo searchOverlay = new jgo(
+                "ร้านอาหารใกล้ฉัน",
+                3,
+                Collections.singletonList(new FakeJkr(restaurantIkq))
+        );
+
+        // 1. jgo.n(jgx) -> pushes search_ui with reviewCount, price, phone, query
+        cb.expectEvents(1);
+        GlMapBridgeService.onSearchResultsUpdated(searchOverlay);
+        assertTrue(cb.awaitEvents(2, TimeUnit.SECONDS));
+
+        BridgeStateStore.SearchUiSnapshot searchUi = GlMapBridgeService.getStateStoreForTest().getLatestSearchUi();
+        assertNotNull(searchUi);
+        assertTrue(searchUi.visible);
+        assertEquals("ร้านอาหารใกล้ฉัน", searchUi.query);
+        assertEquals(1, searchUi.items.size());
+        assertEquals(256, searchUi.items.get(0).reviewCount);
+        assertEquals("฿฿", searchUi.items.get(0).price);
+        assertEquals("+6625551234", searchUi.items.get(0).phone);
+        assertEquals("search_ui", cb.topics.get(cb.topics.size() - 1));
+
+        // 2. mgx.r(kfv, PUSH) -> pushes place with visible=true and price/reviewCount/phone
+        kfv placeCard = new kfv(restaurantIkq);
+        mgx overlayStack = new mgx(placeCard);
+        cb.expectEvents(1);
+        GlMapBridgeService.onOverlayStackChanged(overlayStack, placeCard, ibl.PUSH);
+        assertTrue(cb.awaitEvents(2, TimeUnit.SECONDS));
+
+        BridgeStateStore.PlaceSnapshot placeSnap = GlMapBridgeService.getStateStoreForTest().getLatestPlace();
+        assertNotNull(placeSnap);
+        assertTrue(placeSnap.visible);
+        assertEquals("ครัวบ้านสวน", placeSnap.name);
+        assertEquals(256, placeSnap.reviewCount);
+        assertEquals("฿฿", placeSnap.price);
+        assertEquals("+6625551234", placeSnap.phone);
+        assertEquals("place", cb.topics.get(cb.topics.size() - 1));
+
+        // 3. mgx.r(kfv, POP) -> pushes place visible=false
+        overlayStack.top = null;
+        cb.expectEvents(1);
+        GlMapBridgeService.onOverlayStackChanged(overlayStack, placeCard, ibl.POP);
+        assertTrue(cb.awaitEvents(2, TimeUnit.SECONDS));
+        assertFalse(GlMapBridgeService.getStateStoreForTest().getLatestPlace().visible);
+        assertEquals("place", cb.topics.get(cb.topics.size() - 1));
+
+        // 4. mgx.r(jgo, POP) -> pushes search_ui visible=false
+        cb.expectEvents(1);
+        GlMapBridgeService.onOverlayStackChanged(overlayStack, searchOverlay, ibl.POP);
+        assertTrue(cb.awaitEvents(2, TimeUnit.SECONDS));
+        assertFalse(GlMapBridgeService.getStateStoreForTest().getLatestSearchUi().visible);
+        assertEquals("search_ui", cb.topics.get(cb.topics.size() - 1));
+    }
+
+    @Test
+    public void openNativeSearchWaitsForAsyncJgoResultsBeforeReturning() throws Exception {
+        enableUiCapabilities();
+        RecordingBridgeCallback cb = new RecordingBridgeCallback();
+        GlMapBridgeService.setBridgeEventObserverForTest((topic, payload) -> cb.onBridgeEvent(2, "nonce-wait", 1L, 1L, topic, payload));
+        GlMapBridgeService.setActiveSessionForTest(new GlMapBridgeService.Session(1000, "nonce-wait", 2, cb));
+
+        GlMapBridgeService.setSearchBackendForTest(new MapsSearchEngine.Backend() {
+            @Override
+            public MapsSearchEngine.SearchHandle execute(
+                    Application app, String query, int limit,
+                    GlMapBridgeService.PlacePoint fallbackLocation, MapsSearchEngine.Callback callback
+            ) {
+                callback.onResults("OK", Collections.emptyList());
+                return () -> {};
+            }
+
+            @Override
+            public MapsSearchEngine.SearchHandle executeRich(
+                    Application app, String query, int limit,
+                    GlMapBridgeService.PlacePoint fallbackLocation, Object activeCarNavUiState,
+                    boolean alongRoute, MapsSearchEngine.RichCallback callback
+            ) {
+                // Headless qgc returns quickly before jgo finishes loading
+                callback.onResults("OK", Collections.singletonList(
+                        new BridgeStateStore.SearchUiItem(
+                                "0x1:0x2", "ปั๊ม ปตท.", "ถ.วิภาวดี", 13.78, 100.56,
+                                500, -1, -1, -1, true, "", 4.3f, 1, false, -1, -1,
+                                "+6621112222", 89, "฿"
+                        )
+                ));
+                return () -> {};
+            }
+        }, 5_000L);
+
+        MapsRuntimeBridge bridge = GlMapBridgeService.getRuntimeBridgeForTest();
+        bridge.setUiSearchWaitTimeoutMsForTest(2_000L);
+
+        FakeFnv loadedFnv = new FakeFnv(
+                "0xcc:0xdd", "ปั๊ม ปตท. หน้าจอ", "ถ.วิภาวดี", 13.7810, 100.5610,
+                "+6623334444", 4.5f, 140, "฿"
+        );
+        jgo delayedOverlay = new jgo(
+                "ปั๊มใกล้ฉัน",
+                3,
+                Collections.singletonList(new FakeJkr(new FakeIkq(loadedFnv)))
+        );
+
+        bridge.setNativeSearchUiTriggerForTest((app, frw, query, alongRoute) -> {
+            // Simulate Maps UI finishing 150ms AFTER headless search already completed
+            Thread t = new Thread(() -> {
+                try {
+                    Thread.sleep(150L);
+                } catch (InterruptedException ignored) {
+                }
+                GlMapBridgeService.onSearchResultsUpdated(delayedOverlay);
+            });
+            t.setDaemon(true);
+            t.start();
+            return true;
+        });
+
+        cb.expectEvents(1);
+        CommandRouter.CommandOutcome outcome = bridge.openNativeSearch(
+                null, 77L, "ปั๊มใกล้ฉัน", false, false, -1, -1, "", false
+        );
+        assertEquals(CommandRouter.STATUS_OK, outcome.status);
+        assertEquals("NATIVE_UI_AND_RESULTS", outcome.reasonCode);
+        assertTrue(cb.awaitEvents(2, TimeUnit.SECONDS));
+
+        BridgeStateStore.SearchUiSnapshot searchUi = GlMapBridgeService.getStateStoreForTest().getLatestSearchUi();
+        assertNotNull(searchUi);
+        assertTrue(searchUi.visible);
+        assertEquals(1, searchUi.items.size());
+        assertEquals("ปั๊ม ปตท. หน้าจอ", searchUi.items.get(0).name);
+        assertEquals(140, searchUi.items.get(0).reviewCount);
+        assertEquals("+6623334444", searchUi.items.get(0).phone);
+    }
+
+    private static void enableUiCapabilities() {
+        Properties props = new Properties();
+        props.setProperty("feature.placeDetailsRead.enabled", "true");
+        props.setProperty("feature.nativeSearchListRead.enabled", "true");
+        props.setProperty("feature.openNativeSearch.enabled", "true");
+        props.setProperty("feature.searchNearby.enabled", "true");
+        BridgeSymbols.loadFromPropertiesForTest(props);
+        GlMapBridgeService.getCapabilityRegistryForTest().refreshFromSymbols();
+    }
+
+    private enum ibl {
+        HIDE, POP, PUSH, SHOW
+    }
+
+    private static final class mgx {
+        Object top;
+
+        mgx(Object top) {
+            this.top = top;
+        }
+
+        public Object a() {
+            return top;
+        }
+    }
+
+    private static final class kfv {
+        final FakeKah o;
+
+        kfv(FakeIkq ikq) {
+            this.o = new FakeKah(ikq);
+        }
+    }
+
+    private static final class FakeKah {
+        private final FakeIkj ikj;
+
+        FakeKah(FakeIkq ikq) {
+            this.ikj = new FakeIkj(ikq);
+        }
+
+        public FakeStateFlow c() {
+            return new FakeStateFlow(ikj);
+        }
+    }
+
+    private static final class FakeStateFlow {
+        private final Object value;
+
+        FakeStateFlow(Object value) {
+            this.value = value;
+        }
+
+        public Object d() {
+            return value;
+        }
+    }
+
+    private static final class FakeIkj {
+        private final FakeIkq ikq;
+
+        FakeIkj(FakeIkq ikq) {
+            this.ikq = ikq;
+        }
+
+        public FakeIkq e() {
+            return ikq;
+        }
+    }
+
+    private static final class jgo {
+        final FakeJmh o;
+        final FakeOtr u;
+
+        jgo(String query, int loadState, List<Object> items) {
+            this.o = new FakeJmh(query, loadState, items);
+            this.u = new FakeOtr(query);
+        }
+    }
+
+    private static final class FakeOtr {
+        final String f;
+        final String i;
+
+        FakeOtr(String query) {
+            this.f = query;
+            this.i = query;
+        }
+    }
+
+    private static final class FakeJmh {
+        final FakeJmg s;
+        final int t;
+        private final String title;
+
+        FakeJmh(String title, int loadState, List<Object> items) {
+            this.title = title;
+            this.t = loadState;
+            this.s = new FakeJmg(items);
+        }
+
+        public CharSequence j() {
+            return title;
+        }
+    }
+
+    private static final class FakeJmg {
+        final List<Object> w;
+
+        FakeJmg(List<Object> w) {
+            this.w = w;
+        }
+    }
+
+    private static final class FakeJkr {
+        private final FakeIkq ikq;
+
+        FakeJkr(FakeIkq ikq) {
+            this.ikq = ikq;
+        }
+
+        public FakeIkq g() {
+            return ikq;
+        }
+
+        public Object q() {
+            return null;
+        }
+    }
+
+    private static final class FakeIkq {
+        final String b;
+        final String c;
+        final FakeFnv d;
+        private final FakeUhg uhg;
+
+        FakeIkq(FakeFnv fnv) {
+            this.b = fnv.name;
+            this.c = fnv.address;
+            this.d = fnv;
+            this.uhg = fnv.uhg;
+        }
+
+        public FakeUhg j() {
+            return uhg;
+        }
+    }
+
+    private static final class FakeUhg {
+        final double a;
+        final double b;
+
+        FakeUhg(double lat, double lon) {
+            this.a = lat;
+            this.b = lon;
+        }
+    }
+
+    private static final class FakeUgz {
+        private final String id;
+
+        FakeUgz(String id) {
+            this.id = id;
+        }
+
+        public String m() {
+            return id;
+        }
+    }
+
+    private static final class FakeFnv {
+        final String name;
+        final String address;
+        final FakeUhg uhg;
+        private final FakeUgz ugz;
+        private final String phone;
+        private final float rating;
+        private final int reviewCount;
+        private final String price;
+
+        FakeFnv(String id, String name, String address, double lat, double lon,
+                String phone, float rating, int reviewCount, String price) {
+            this.ugz = new FakeUgz(id);
+            this.name = name;
+            this.address = address;
+            this.uhg = new FakeUhg(lat, lon);
+            this.phone = phone;
+            this.rating = rating;
+            this.reviewCount = reviewCount;
+            this.price = price;
+        }
+
+        public String Q(boolean z) { return name; }
+        public String G() { return name; }
+        public String R() { return name; }
+        public String S() { return address; }
+        public String T() { return address; }
+        public FakeUgz i() { return ugz; }
+        public String N() { return phone; }
+        public float a() { return rating; }
+        public int b() { return reviewCount; }
+        public String J() { return price; }
+        public String H() { return price; }
+    }
+
+    private static final class RecordingBridgeCallback implements IGlMapBridgeCallback {
+        final List<String> topics = new CopyOnWriteArrayList<>();
+        private volatile CountDownLatch latch = new CountDownLatch(0);
+
+        void expectEvents(int count) {
+            latch = new CountDownLatch(count);
+        }
+
+        boolean awaitEvents(long timeout, TimeUnit unit) throws InterruptedException {
+            return latch.await(timeout, unit);
+        }
+
+        @Override
+        public void onSearchResult(int version, String nonce, long requestId, String status,
+                                   String[] names, double[] lats, double[] lons) {
+        }
+
+        @Override
+        public void onDestinationChanged(int version, String nonce, long sessionEpoch, String routeId,
+                                         long sequence, String status, String destName, double destLat,
+                                         double destLon, String[] wpNames, double[] wpLats, double[] wpLons) {
+        }
+
+        @Override
+        public void onBridgeEvent(int protocolVersion, String nonce, long sessionEpoch, long sequence,
+                                  String topic, Bundle payload) {
+            topics.add(topic);
+            latch.countDown();
+        }
+
+        @Override
+        public void onCommandResult(int protocolVersion, String nonce, long commandId, String command,
+                                    String status, String reasonCode, Bundle result) {
+        }
+
+        @Override
+        public IBinder asBinder() {
+            return null;
         }
     }
 }

@@ -20,6 +20,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -40,6 +41,11 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     private static final String TAG = "GlMapBridgeRuntime";
     private static final long MAIN_THREAD_TIMEOUT_MS = 2_000L;
     private static final long DIRECTIONS_TIMEOUT_MS = 6_000L;
+    private static final long DEFAULT_UI_SEARCH_WAIT_TIMEOUT_MS = 3_000L;
+
+    interface NativeSearchUiTrigger {
+        boolean open(Application app, Object frw, String query, boolean alongRoute) throws Exception;
+    }
 
     private static volatile WeakReference<Object> activeFrwRef = new WeakReference<>(null);
     private static volatile Object cachedFkt;
@@ -49,6 +55,10 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     private final BridgeStateStore stateStore;
     private final MapsRouteOptionsController.Backend routeOptionsBackend;
     private final MapsSearchEngine.Backend searchBackend;
+    private final AtomicReference<CompletableFuture<BridgeStateStore.SearchUiSnapshot>> pendingUiSearchFuture =
+            new AtomicReference<>();
+    private volatile long uiSearchWaitTimeoutMs = DEFAULT_UI_SEARCH_WAIT_TIMEOUT_MS;
+    private volatile NativeSearchUiTrigger nativeSearchUiTrigger = this::triggerNativeSearchUiDefault;
 
     MapsRuntimeBridge(
             BridgeCapabilityRegistry capabilities,
@@ -80,6 +90,19 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         activeFrwRef = new WeakReference<>(null);
         cachedFkt = null;
         lastCarNavUiState = null;
+    }
+
+    void setUiSearchWaitTimeoutMsForTest(long timeoutMs) {
+        this.uiSearchWaitTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_UI_SEARCH_WAIT_TIMEOUT_MS;
+    }
+
+    void setNativeSearchUiTriggerForTest(NativeSearchUiTrigger trigger) {
+        this.nativeSearchUiTrigger = trigger != null ? trigger : this::triggerNativeSearchUiDefault;
+    }
+
+    boolean hasPendingUiSearch() {
+        CompletableFuture<BridgeStateStore.SearchUiSnapshot> pending = pendingUiSearchFuture.get();
+        return pending != null && !pending.isDone();
     }
 
     @Override
@@ -585,44 +608,180 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             return null;
         }
         try {
-            List<BridgeStateStore.SearchUiItem> rawItems = runOnMainThread(() -> {
+            return runOnMainThread(() -> {
                 Object jgo = getActiveSearchOverlay(frw);
-                if (jgo == null) {
-                    return null;
-                }
-                Object jmh = resolveOptionalFieldValue(jgo, "o");
-                Object jmg = jmh != null ? resolveOptionalFieldValue(jmh, "s") : null;
-                Object rawList = jmg != null ? resolveOptionalFieldValue(jmg, "w") : null;
-                if (!(rawList instanceof List<?>)) {
-                    return Collections.<BridgeStateStore.SearchUiItem>emptyList();
-                }
-                List<?> jkrList = (List<?>) rawList;
-                List<BridgeStateStore.SearchUiItem> items = new ArrayList<>(Math.min(jkrList.size(), BridgeStateStore.MAX_SEARCH_UI_ITEMS));
-                for (Object jkr : jkrList) {
-                    if (items.size() >= BridgeStateStore.MAX_SEARCH_UI_ITEMS) break;
-                    BridgeStateStore.SearchUiItem item = jkr == null ? null : extractSearchItemFromJkr(jkr, navSnap);
-                    if (item == null) break; // Keep exported positions aligned with the visible list.
-                    items.add(item);
-                }
-                return items;
+                return syncSearchUiFromJgo(jgo, navSnap, nowMs, false);
             });
-
-            if (rawItems == null) {
-                return stateStore.updateSearchUi(false, "", false, Collections.emptyList());
-            }
-            boolean isAlong = navSnap != null && navSnap.isActive();
-            List<BridgeStateStore.SearchUiItem> enriched = isAlong
-                    ? BridgeStateStore.enrichAndFilterAlongRoute(
-                            rawItems, navSnap.remainingPolylinePoints, false, -1, -1)
-                    : rawItems;
-            String prevQuery = stateStore.getLatestSearchUi() != null ? stateStore.getLatestSearchUi().query : "";
-            BridgeStateStore.SearchUiSnapshot updated =
-                    stateStore.updateSearchUi(true, prevQuery, isAlong, enriched);
-            return updated != null ? updated : stateStore.getLatestSearchUi();
         } catch (Throwable t) {
             capabilities.recordFailure(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ, t);
             return null;
         }
+    }
+
+    void handleOverlayStackChanged(Object mgx, Object mht, Object ibl) {
+        if (mgx == null || mht == null || ibl == null) return;
+        String eventType = (ibl instanceof Enum<?>) ? ((Enum<?>) ibl).name() : String.valueOf(ibl);
+        String overlayName = mht.getClass().getSimpleName();
+        long nowMs = System.currentTimeMillis();
+
+        if (capabilities.isEnabled(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ)) {
+            try {
+                boolean isPlaceOverlay = "kfv".equals(overlayName) || "kdo".equals(overlayName);
+                if (isPlaceOverlay) {
+                    BridgeStateStore.PlaceSnapshot placeSnap = null;
+                    if ("PUSH".equals(eventType) || "SHOW".equals(eventType)) {
+                        Object ikq = extractIkqFromPlaceOverlay(mht);
+                        placeSnap = ikq != null
+                                ? buildPlaceSnapshotFromIkq(ikq, nowMs)
+                                : BridgeStateStore.PlaceSnapshot.hidden(nowMs);
+                    } else if ("POP".equals(eventType)) {
+                        Object newTop = invokeNoArgSafely(mgx, "a");
+                        Object newIkq = newTop != null ? extractIkqFromPlaceOverlay(newTop) : null;
+                        placeSnap = newIkq != null
+                                ? buildPlaceSnapshotFromIkq(newIkq, nowMs)
+                                : BridgeStateStore.PlaceSnapshot.hidden(nowMs);
+                    } else if ("HIDE".equals(eventType)) {
+                        placeSnap = BridgeStateStore.PlaceSnapshot.hidden(nowMs);
+                    }
+                    if (placeSnap != null && stateStore.updatePlace(placeSnap)) {
+                        GlMapBridgeService.emitBridgeEvent(BridgeStateStore.TOPIC_PLACE, placeSnap.toBundle());
+                    }
+                } else if ("PUSH".equals(eventType) || "SHOW".equals(eventType)) {
+                    BridgeStateStore.PlaceSnapshot prevPlace = stateStore.getLatestPlace();
+                    if (prevPlace != null && prevPlace.visible) {
+                        BridgeStateStore.PlaceSnapshot hidden = BridgeStateStore.PlaceSnapshot.hidden(nowMs);
+                        if (stateStore.updatePlace(hidden)) {
+                            GlMapBridgeService.emitBridgeEvent(BridgeStateStore.TOPIC_PLACE, hidden.toBundle());
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                capabilities.recordFailure(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ, t);
+            }
+        }
+
+        if (capabilities.isEnabled(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ)
+                && "jgo".equals(overlayName)) {
+            try {
+                BridgeStateStore.NavSnapshot navSnap = stateStore.getLatestNav();
+                if ("POP".equals(eventType)) {
+                    Object frw = activeFrwRef.get();
+                    Object remainingJgo = frw != null ? getActiveSearchOverlay(frw) : null;
+                    if (remainingJgo == null) {
+                        Object top = invokeNoArgSafely(mgx, "a");
+                        if (top != null && "jgo".equals(top.getClass().getSimpleName())) {
+                            remainingJgo = top;
+                        }
+                    }
+                    syncSearchUiFromJgo(remainingJgo, navSnap, nowMs, true);
+                } else if ("PUSH".equals(eventType) || "SHOW".equals(eventType)) {
+                    syncSearchUiFromJgo(mht, navSnap, nowMs, true);
+                }
+            } catch (Throwable t) {
+                capabilities.recordFailure(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ, t);
+            }
+        }
+    }
+
+    void handleSearchResultsUpdated(Object jgo) {
+        if (jgo == null || !capabilities.isEnabled(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ)) {
+            return;
+        }
+        try {
+            long nowMs = System.currentTimeMillis();
+            BridgeStateStore.NavSnapshot navSnap = stateStore.getLatestNav();
+            BridgeStateStore.SearchUiSnapshot snapshot = syncSearchUiFromJgo(jgo, navSnap, nowMs, true);
+            if (snapshot != null) {
+                CompletableFuture<BridgeStateStore.SearchUiSnapshot> pending =
+                        pendingUiSearchFuture.getAndSet(null);
+                if (pending != null) {
+                    pending.complete(snapshot);
+                }
+            }
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ, t);
+        }
+    }
+
+    private BridgeStateStore.SearchUiSnapshot syncSearchUiFromJgo(
+            Object jgo,
+            BridgeStateStore.NavSnapshot navSnap,
+            long nowMs,
+            boolean emitEvent
+    ) {
+        if (jgo == null) {
+            BridgeStateStore.SearchUiSnapshot hidden =
+                    stateStore.updateSearchUi(false, "", false, Collections.emptyList());
+            if (hidden != null && emitEvent) {
+                GlMapBridgeService.emitBridgeEvent(BridgeStateStore.TOPIC_SEARCH_UI, hidden.toBundle());
+            }
+            return hidden != null ? hidden : stateStore.getLatestSearchUi();
+        }
+        int loadState = readJmhLoadState(jgo);
+        List<BridgeStateStore.SearchUiItem> rawItems = extractSearchItemsFromJgo(jgo, navSnap);
+        if (loadState == 1 && rawItems.isEmpty()) {
+            // Search UI is still loading (CAR_LOADING_SEARCH_RESULTS); jgo.n(jgx) will push once loaded.
+            return null;
+        }
+        boolean isAlong = navSnap != null && navSnap.isActive();
+        List<BridgeStateStore.SearchUiItem> enriched = isAlong
+                ? BridgeStateStore.enrichAndFilterAlongRoute(
+                        rawItems, navSnap.remainingPolylinePoints, false, -1, -1)
+                : rawItems;
+        String prevQuery = stateStore.getLatestSearchUi() != null ? stateStore.getLatestSearchUi().query : "";
+        String query = extractSearchQueryFromJgo(jgo, prevQuery);
+        BridgeStateStore.SearchUiSnapshot updated =
+                stateStore.updateSearchUi(true, query, isAlong, enriched);
+        if (updated != null && emitEvent) {
+            GlMapBridgeService.emitBridgeEvent(BridgeStateStore.TOPIC_SEARCH_UI, updated.toBundle());
+        }
+        return updated != null ? updated : stateStore.getLatestSearchUi();
+    }
+
+    private static List<BridgeStateStore.SearchUiItem> extractSearchItemsFromJgo(
+            Object jgo,
+            BridgeStateStore.NavSnapshot navSnap
+    ) {
+        Object jmh = resolveOptionalFieldValue(jgo, "o");
+        Object jmg = jmh != null ? resolveOptionalFieldValue(jmh, "s") : null;
+        Object rawList = jmg != null ? resolveOptionalFieldValue(jmg, "w") : null;
+        if (!(rawList instanceof List<?>)) {
+            return Collections.emptyList();
+        }
+        List<?> jkrList = (List<?>) rawList;
+        List<BridgeStateStore.SearchUiItem> items = new ArrayList<>(
+                Math.min(jkrList.size(), BridgeStateStore.MAX_SEARCH_UI_ITEMS));
+        for (Object jkr : jkrList) {
+            if (items.size() >= BridgeStateStore.MAX_SEARCH_UI_ITEMS) break;
+            BridgeStateStore.SearchUiItem item = jkr == null ? null : extractSearchItemFromJkr(jkr, navSnap);
+            if (item == null) break; // Keep exported positions aligned with the visible list.
+            items.add(item);
+        }
+        return items;
+    }
+
+    private static int readJmhLoadState(Object jgo) {
+        Object jmh = resolveOptionalFieldValue(jgo, "o");
+        return jmh != null ? readIntField(jmh, "t", -1) : -1;
+    }
+
+    private static String extractSearchQueryFromJgo(Object jgo, String fallback) {
+        Object jmh = resolveOptionalFieldValue(jgo, "o");
+        if (jmh != null) {
+            Object titleObj = invokeNoArgSafely(jmh, "j");
+            if (titleObj != null) {
+                String title = titleObj.toString().trim();
+                if (!title.isEmpty()) return title;
+            }
+        }
+        Object otr = resolveOptionalFieldValue(jgo, "u");
+        if (otr != null) {
+            String queryI = asTrimmedString(resolveOptionalFieldValue(otr, "i"));
+            if (!queryI.isEmpty()) return queryI;
+            String queryF = asTrimmedString(resolveOptionalFieldValue(otr, "f"));
+            if (!queryF.isEmpty()) return queryF;
+        }
+        return fallback != null ? fallback : "";
     }
 
     // =========================================================================
@@ -779,6 +938,50 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         }
     }
 
+    private boolean triggerNativeSearchUiDefault(
+            Application app,
+            Object frw,
+            String query,
+            boolean alongRoute
+    ) throws Exception {
+        if (frw == null || app == null) {
+            return false;
+        }
+        Boolean opened = runOnMainThread(() -> {
+            Object otr = buildOtr(app.getClassLoader(), query);
+            if (otr == null) return Boolean.FALSE;
+            Object ikx = resolveField(frw.getClass(), BridgeSymbols.get("frw.ikx", "r")).get(frw);
+            if (ikx == null) return Boolean.FALSE;
+            Class<?> otrClass = app.getClassLoader().loadClass("otr");
+            Class<?> jwmClass = app.getClassLoader().loadClass("jwm");
+
+            if (alongRoute) {
+                Object isj = resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.navController", "z"));
+                if (isj == null) {
+                    Object gan = resolveOptionalFieldValue(frw, BridgeSymbols.get("frw.gan", "j"));
+                    Object pgdF = gan != null ? resolveOptionalFieldValue(gan, "f") : null;
+                    isj = pgdF != null ? resolveOptionalFieldValue(pgdF, "a") : null;
+                }
+                if (isj != null) {
+                    Object jwmEnum = findEnumConstant(jwmClass, "ADD_STOP_CATEGORICAL");
+                    Method m = resolveMethod(isj.getClass(), "a", otrClass, jwmClass, boolean.class, boolean.class);
+                    m.invoke(isj, otr, jwmEnum, Boolean.FALSE, Boolean.FALSE);
+                    return Boolean.TRUE;
+                }
+            } else {
+                Object ilh = resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.freeNavController", "G"));
+                if (ilh != null) {
+                    Object jwmEnum = findEnumConstant(jwmClass, "INTENT_SEARCH_VOICE");
+                    Method m = resolveMethod(ilh.getClass(), "a", otrClass, jwmClass, boolean.class, boolean.class);
+                    m.invoke(ilh, otr, jwmEnum, Boolean.FALSE, Boolean.FALSE);
+                    return Boolean.TRUE;
+                }
+            }
+            return Boolean.FALSE;
+        });
+        return Boolean.TRUE.equals(opened);
+    }
+
     @Override
     public CommandRouter.CommandOutcome openNativeSearch(
             Application app,
@@ -793,49 +996,24 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     ) {
         boolean nativeUiTriggered = false;
         final Object frw = activeFrwRef.get();
+        CompletableFuture<BridgeStateStore.SearchUiSnapshot> uiWaiter = new CompletableFuture<>();
+        CompletableFuture<BridgeStateStore.SearchUiSnapshot> prevWaiter =
+                pendingUiSearchFuture.getAndSet(uiWaiter);
+        if (prevWaiter != null) {
+            prevWaiter.cancel(false);
+        }
 
         // 1. Trigger Native Maps Automotive Search UI (jgo) when Maps Activity is ready
-        if (frw != null && app != null) {
-            try {
-                Boolean opened = runOnMainThread(() -> {
-                    Object otr = buildOtr(app.getClassLoader(), query);
-                    if (otr == null) return Boolean.FALSE;
-                    Object ikx = resolveField(frw.getClass(), BridgeSymbols.get("frw.ikx", "r")).get(frw);
-                    if (ikx == null) return Boolean.FALSE;
-                    Class<?> otrClass = app.getClassLoader().loadClass("otr");
-                    Class<?> jwmClass = app.getClassLoader().loadClass("jwm");
-
-                    if (alongRoute) {
-                        Object isj = resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.navController", "z"));
-                        if (isj == null) {
-                            Object gan = resolveOptionalFieldValue(frw, BridgeSymbols.get("frw.gan", "j"));
-                            Object pgdF = gan != null ? resolveOptionalFieldValue(gan, "f") : null;
-                            isj = pgdF != null ? resolveOptionalFieldValue(pgdF, "a") : null;
-                        }
-                        if (isj != null) {
-                            Object jwmEnum = findEnumConstant(jwmClass, "ADD_STOP_CATEGORICAL");
-                            Method m = resolveMethod(isj.getClass(), "a", otrClass, jwmClass, boolean.class, boolean.class);
-                            m.invoke(isj, otr, jwmEnum, Boolean.FALSE, Boolean.FALSE);
-                            return Boolean.TRUE;
-                        }
-                    } else {
-                        Object ilh = resolveOptionalFieldValue(ikx, BridgeSymbols.get("ikx.freeNavController", "G"));
-                        if (ilh != null) {
-                            Object jwmEnum = findEnumConstant(jwmClass, "INTENT_SEARCH_VOICE");
-                            Method m = resolveMethod(ilh.getClass(), "a", otrClass, jwmClass, boolean.class, boolean.class);
-                            m.invoke(ilh, otr, jwmEnum, Boolean.FALSE, Boolean.FALSE);
-                            return Boolean.TRUE;
-                        }
-                    }
-                    return Boolean.FALSE;
-                });
-                nativeUiTriggered = Boolean.TRUE.equals(opened);
-            } catch (Throwable t) {
-                capabilities.recordFailure(
-                        alongRoute ? BridgeCapabilityRegistry.CAP_SEARCH_ALONG_ROUTE : BridgeCapabilityRegistry.CAP_OPEN_NATIVE_SEARCH,
-                        t
-                );
-            }
+        try {
+            nativeUiTriggered = nativeSearchUiTrigger.open(app, frw, query, alongRoute);
+        } catch (Throwable t) {
+            capabilities.recordFailure(
+                    alongRoute ? BridgeCapabilityRegistry.CAP_SEARCH_ALONG_ROUTE : BridgeCapabilityRegistry.CAP_OPEN_NATIVE_SEARCH,
+                    t
+            );
+        }
+        if (!nativeUiTriggered) {
+            pendingUiSearchFuture.compareAndSet(uiWaiter, null);
         }
 
         // 2. Also execute Path A++ headless SAR / nearby search so Gemini gets filtered detour results
@@ -880,6 +1058,7 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             }
         } catch (InterruptedException e) {
             if (search != null) search.cancel();
+            pendingUiSearchFuture.compareAndSet(uiWaiter, null);
             Thread.currentThread().interrupt();
             return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_OPEN_NATIVE_SEARCH,
                     CommandRouter.STATUS_EXECUTION_FAILED, "INTERRUPTED", null);
@@ -894,24 +1073,49 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         BridgeStateStore.NavSnapshot currentNav = stateStore.getLatestNav();
         boolean routeChanged = alongRoute && (currentNav == null || !currentNav.isActive()
                 || !currentNav.routeId.equals(navSnap != null ? navSnap.routeId : ""));
+
+        BridgeStateStore.SearchUiSnapshot visible = null;
         if (nativeUiTriggered) {
-            BridgeStateStore.SearchUiSnapshot visible = readVisibleSearchListSnapshot(currentNav, System.currentTimeMillis());
-            if (visible != null) {
-                GlMapBridgeService.emitBridgeEvent(BridgeStateStore.TOPIC_SEARCH_UI, visible.toBundle());
+            try {
+                visible = uiWaiter.get(uiSearchWaitTimeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                pendingUiSearchFuture.compareAndSet(uiWaiter, null);
+                Thread.currentThread().interrupt();
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_OPEN_NATIVE_SEARCH,
+                        CommandRouter.STATUS_EXECUTION_FAILED, "INTERRUPTED", null);
+            } catch (TimeoutException | CancellationException | ExecutionException ignored) {
+                pendingUiSearchFuture.compareAndSet(uiWaiter, null);
+            }
+            if (visible == null) {
+                BridgeStateStore.SearchUiSnapshot prevVisible = stateStore.getLatestSearchUi();
+                visible = readVisibleSearchListSnapshot(currentNav, System.currentTimeMillis());
+                if (visible != null && visible != prevVisible) {
+                    GlMapBridgeService.emitBridgeEvent(BridgeStateStore.TOPIC_SEARCH_UI, visible.toBundle());
+                }
             }
         }
 
         boolean resultsReady = "OK".equals(statusRef.get()) && !routeChanged;
         if (nativeUiTriggered || resultsReady) {
-            Bundle result = new Bundle();
-            result.putBoolean("nativeUiOpened", nativeUiTriggered);
-            if (resultsReady) {
-                // These candidates have their own order and are never a source of native list indexes.
-                Bundle candidates = new BridgeStateStore.SearchUiSnapshot(
-                        false, 0L, query, alongRoute, filtered, System.currentTimeMillis()).toBundle();
-                candidates.putString("distanceMetric", alongRoute ? "OFFSET_FROM_ROUTE" : "UNAVAILABLE");
-                if (alongRoute) candidates.putString("routeId", currentNav.routeId);
-                result.putBundle("candidates", candidates);
+            Bundle result = BridgeStateStore.safeNewBundle();
+            if (result != null) {
+                result.putBoolean("nativeUiOpened", nativeUiTriggered);
+                if (visible != null && visible.visible) {
+                    Bundle searchUiBundle = visible.toBundle();
+                    if (searchUiBundle != null) {
+                        result.putBundle("searchUi", searchUiBundle);
+                    }
+                }
+                if (resultsReady) {
+                    // These candidates have their own order and are never a source of native list indexes.
+                    Bundle candidates = new BridgeStateStore.SearchUiSnapshot(
+                            false, 0L, query, alongRoute, filtered, System.currentTimeMillis()).toBundle();
+                    if (candidates != null) {
+                        candidates.putString("distanceMetric", alongRoute ? "OFFSET_FROM_ROUTE" : "UNAVAILABLE");
+                        if (alongRoute) candidates.putString("routeId", currentNav.routeId);
+                        result.putBundle("candidates", candidates);
+                    }
+                }
             }
             return new CommandRouter.CommandOutcome(
                     commandId, CommandRouter.CMD_OPEN_NATIVE_SEARCH, CommandRouter.STATUS_OK,
@@ -1137,6 +1341,23 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     // Internal Navigation / Directions / Overlay / Placemark Helpers
     // =========================================================================
 
+    static Object buildTurnByTurnOptions(ClassLoader loader) throws ReflectiveOperationException {
+        Class<?> detailClass = loader.loadClass("ajbs");
+        Object turnByTurn = findEnumConstant(detailClass, "TURN_BY_TURN");
+        if (turnByTurn == null) throw new NoSuchFieldException("ajbs.TURN_BY_TURN");
+
+        // Maps inlines the hzo constructor. Call the same hzx constructor used by hzo.a(),
+        // with all options defaulted except detail (bit 0) and priority (bit 6).
+        Constructor<?> optionsConstructor = loader.loadClass("hzx").getDeclaredConstructor(
+                detailClass, loader.loadClass("oca"), loader.loadClass("aepl"), boolean.class,
+                loader.loadClass("nde"), boolean.class, int.class, loader.loadClass("hzw"),
+                boolean.class, boolean.class, boolean.class, boolean.class, int.class);
+        optionsConstructor.setAccessible(true);
+        return optionsConstructor.newInstance(
+                turnByTurn, null, null, false, null, false, 2, null,
+                false, false, false, false, 0x3fbe);
+    }
+
     private boolean startOrUpdateGuidance(
             Application app,
             List<Object> destIkqs,
@@ -1153,14 +1374,7 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         final Object jez = getSingleton(app, fkt, BridgeSymbols.get("fkt.jez", "wv"));
         if (hzn == null || jez == null) return false;
 
-        // Build hzx via hzo builder: hzo.i(ajbs.TURN_BY_TURN); hzo.h(2); hzo.a()
-        Class<?> hzoClass = cl.loadClass("hzo");
-        Object hzo = hzoClass.getDeclaredConstructor().newInstance();
-        Class<?> ajbsClass = cl.loadClass("ajbs");
-        Object turnByTurn = findEnumConstant(ajbsClass, "TURN_BY_TURN");
-        resolveMethod(hzoClass, "i", ajbsClass).invoke(hzo, turnByTurn);
-        resolveMethod(hzoClass, "h", int.class).invoke(hzo, 2);
-        Object hzx = resolveMethod(hzoClass, "a").invoke(hzo);
+        Object hzx = buildTurnByTurnOptions(cl);
 
         Object hza = resolveMethod(hzn.getClass(), "a").invoke(hzn);
         Class<?> aodpClass = cl.loadClass("aodp");
@@ -1385,6 +1599,7 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             String hoursSummary = "";
             float rating = -1f;
             int reviewCount = -1;
+            String price = "";
             int evTotal = -1;
             int evAvail = -1;
             int evMaxKw = -1;
@@ -1404,6 +1619,7 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                 hoursSummary = hours.summary;
                 rating = extractFnvRating(fnv);
                 reviewCount = extractFnvReviewCount(fnv);
+                price = extractFnvPrice(fnv);
                 EvPortInfo ev = extractFnvEvPorts(fnv);
                 evTotal = ev.total;
                 evAvail = ev.available;
@@ -1424,6 +1640,7 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                     hoursSummary,
                     rating,
                     reviewCount,
+                    price,
                     -1,
                     -1,
                     evTotal,
@@ -1464,7 +1681,23 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                     ? (int) Math.round(PolylineUtils.haversineMeters(navSnap.currentLat, navSnap.currentLon, lat, lon))
                     : -1;
             Object fnv = resolveOptionalFieldValue(ikq, "d");
-            return buildSearchUiItemFromFnv(fnv, name, addr, lat, lon, distM, xnqDetourSec);
+            BridgeStateStore.SearchUiItem item = buildSearchUiItemFromFnv(fnv, name, addr, lat, lon, distM, xnqDetourSec);
+            if (item.rating < 0f && xnq != null) {
+                Object xnqRating = invokeNoArgSafely(xnq, "k");
+                if (xnqRating instanceof Float) {
+                    float f = (Float) xnqRating;
+                    if (!Float.isNaN(f) && f > 0f && f <= 5f) {
+                        return new BridgeStateStore.SearchUiItem(
+                                item.placeId, item.name, item.address, item.lat, item.lon,
+                                item.distanceM, item.distanceAlongRouteM, item.detourDistanceM,
+                                item.detourSec, item.isAheadOnRoute, item.detourSource,
+                                f, item.openNow, item.isEvCharger, item.evMaxKw,
+                                item.evAvailableStalls, item.phone, item.reviewCount, item.price
+                        );
+                    }
+                }
+            }
+            return item;
         } catch (Throwable ignored) {
             return null;
         }
@@ -1487,6 +1720,8 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         String placeId = "";
         String phone = "";
         float rating = -1f;
+        int reviewCount = -1;
+        String price = "";
         int openNow = -1;
         int detourSec = fallbackDetourSec;
         boolean isEv = false;
@@ -1499,6 +1734,8 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             placeId = extractFnvPlaceId(fnv);
             phone = extractFnvPhone(fnv);
             rating = extractFnvRating(fnv);
+            reviewCount = extractFnvReviewCount(fnv);
+            price = extractFnvPrice(fnv);
             HoursInfo h = extractFnvHours(fnv);
             openNow = h.openNow;
 
@@ -1533,13 +1770,15 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                 isEv,
                 evMaxKw,
                 evAvail,
-                phone
+                phone,
+                reviewCount,
+                price
         );
     }
 
     private static String extractFnvName(Object fnv) {
         try {
-            Method q = fnv.getClass().getMethod("Q", boolean.class);
+            Method q = resolveMethod(fnv.getClass(), "Q", boolean.class);
             String s = asTrimmedString(q.invoke(fnv, Boolean.TRUE));
             if (!s.isEmpty()) return s;
         } catch (Throwable ignored) {
@@ -1653,6 +1892,12 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         } catch (Throwable ignored) {
         }
         return -1;
+    }
+
+    private static String extractFnvPrice(Object fnv) {
+        String jPrice = asTrimmedString(invokeNoArgSafely(fnv, "J"));
+        if (!jPrice.isEmpty()) return jPrice;
+        return asTrimmedString(invokeNoArgSafely(fnv, "H"));
     }
 
     private static final class EvPortInfo {

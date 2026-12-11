@@ -384,6 +384,7 @@ final class BridgeStateStore {
         final String hoursSummary;
         final float rating;
         final int reviewCount;
+        final String price;
         final int distanceM;
         final int etaSec;
         final int evTotalStalls;
@@ -413,6 +414,33 @@ final class BridgeStateStore {
                 String[] evConnectorSummaries,
                 long updatedAtMs
         ) {
+            this(visible, placeId, name, address, category, lat, lon, phone, openNow, hoursSummary,
+                    rating, reviewCount, "", distanceM, etaSec, evTotalStalls, evAvailableStalls,
+                    evMaxKw, evConnectorSummaries, updatedAtMs);
+        }
+
+        PlaceSnapshot(
+                boolean visible,
+                String placeId,
+                String name,
+                String address,
+                String category,
+                double lat,
+                double lon,
+                String phone,
+                int openNow,
+                String hoursSummary,
+                float rating,
+                int reviewCount,
+                String price,
+                int distanceM,
+                int etaSec,
+                int evTotalStalls,
+                int evAvailableStalls,
+                int evMaxKw,
+                String[] evConnectorSummaries,
+                long updatedAtMs
+        ) {
             this.visible = visible;
             this.placeId = nonNull(placeId, "");
             this.name = nonNull(name, "");
@@ -426,6 +454,7 @@ final class BridgeStateStore {
             this.hoursSummary = nonNull(hoursSummary, "");
             this.rating = rating;
             this.reviewCount = reviewCount;
+            this.price = nonNull(price, "");
             this.distanceM = distanceM;
             this.etaSec = etaSec;
             this.evTotalStalls = evTotalStalls;
@@ -438,7 +467,7 @@ final class BridgeStateStore {
         static PlaceSnapshot hidden(long nowMs) {
             return new PlaceSnapshot(
                     false, "", "", "", "", 0.0, 0.0, "", -1, "",
-                    -1f, -1, -1, -1, -1, -1, -1, EMPTY_STRINGS, nowMs
+                    -1f, -1, "", -1, -1, -1, -1, -1, EMPTY_STRINGS, nowMs
             );
         }
 
@@ -449,9 +478,12 @@ final class BridgeStateStore {
                     && name.equals(other.name)
                     && address.equals(other.address)
                     && phone.equals(other.phone)
+                    && price.equals(other.price)
                     && Double.doubleToLongBits(lat) == Double.doubleToLongBits(other.lat)
                     && Double.doubleToLongBits(lon) == Double.doubleToLongBits(other.lon)
                     && openNow == other.openNow
+                    && Float.floatToIntBits(rating) == Float.floatToIntBits(other.rating)
+                    && reviewCount == other.reviewCount
                     && evAvailableStalls == other.evAvailableStalls;
         }
 
@@ -470,6 +502,7 @@ final class BridgeStateStore {
             w.putString("hoursSummary", hoursSummary);
             w.putFloat("rating", rating);
             w.putInt("reviewCount", reviewCount);
+            w.putString("price", price);
             w.putInt("distanceM", distanceM);
             w.putInt("etaSec", etaSec);
             w.putInt("evTotalStalls", evTotalStalls);
@@ -479,7 +512,8 @@ final class BridgeStateStore {
         }
 
         Bundle toBundle() {
-            Bundle b = new Bundle();
+            Bundle b = safeNewBundle();
+            if (b == null) return null;
             populate(wrapBundle(b));
             return b;
         }
@@ -503,6 +537,8 @@ final class BridgeStateStore {
         final int evMaxKw;
         final int evAvailableStalls;
         final String phone;
+        final int reviewCount;
+        final String price;
 
         SearchUiItem(
                 String placeId,
@@ -523,6 +559,32 @@ final class BridgeStateStore {
                 int evAvailableStalls,
                 String phone
         ) {
+            this(placeId, name, address, lat, lon, distanceM, distanceAlongRouteM, detourDistanceM,
+                    detourSec, isAheadOnRoute, detourSource, rating, openNow, isEvCharger,
+                    evMaxKw, evAvailableStalls, phone, -1, "");
+        }
+
+        SearchUiItem(
+                String placeId,
+                String name,
+                String address,
+                double lat,
+                double lon,
+                int distanceM,
+                int distanceAlongRouteM,
+                int detourDistanceM,
+                int detourSec,
+                boolean isAheadOnRoute,
+                String detourSource,
+                float rating,
+                int openNow,
+                boolean isEvCharger,
+                int evMaxKw,
+                int evAvailableStalls,
+                String phone,
+                int reviewCount,
+                String price
+        ) {
             this.placeId = nonNull(placeId, "");
             this.name = nonNull(name, "");
             this.address = nonNull(address, "");
@@ -540,6 +602,8 @@ final class BridgeStateStore {
             this.evMaxKw = evMaxKw;
             this.evAvailableStalls = evAvailableStalls;
             this.phone = nonNull(phone, "");
+            this.reviewCount = reviewCount;
+            this.price = nonNull(price, "");
         }
 
         boolean samePlace(SearchUiItem other) {
@@ -596,7 +660,10 @@ final class BridgeStateStore {
                 SearchUiItem b = other.items.get(i);
                 if (!a.samePlace(b)
                         || a.detourDistanceM != b.detourDistanceM
-                        || a.detourSec != b.detourSec) {
+                        || a.detourSec != b.detourSec
+                        || a.reviewCount != b.reviewCount
+                        || !a.price.equals(b.price)
+                        || !a.phone.equals(b.phone)) {
                     return false;
                 }
             }
@@ -620,6 +687,9 @@ final class BridgeStateStore {
             boolean[] isEvCharger = new boolean[n];
             int[] evMaxKw = new int[n];
             int[] evAvailableStalls = new int[n];
+            int[] reviewCounts = new int[n];
+            String[] prices = new String[n];
+            String[] phones = new String[n];
 
             for (int i = 0; i < n; i++) {
                 SearchUiItem item = items.get(i);
@@ -638,6 +708,9 @@ final class BridgeStateStore {
                 isEvCharger[i] = item.isEvCharger;
                 evMaxKw[i] = item.evMaxKw;
                 evAvailableStalls[i] = item.evAvailableStalls;
+                reviewCounts[i] = item.reviewCount;
+                prices[i] = item.price;
+                phones[i] = item.phone;
             }
 
             w.putInt("schemaVersion", SCHEMA_VERSION);
@@ -661,6 +734,9 @@ final class BridgeStateStore {
             w.putBooleanArray("isAheadOnRoute", isAheadOnRoute);
             w.putStringArray("detourSource", detourSource);
             w.putFloatArray("ratings", ratings);
+            w.putIntArray("reviewCounts", reviewCounts);
+            w.putStringArray("prices", prices);
+            w.putStringArray("phones", phones);
             w.putIntArray("openNow", openNow);
             w.putBooleanArray("isEvCharger", isEvCharger);
             w.putIntArray("evMaxKw", evMaxKw);
@@ -668,7 +744,8 @@ final class BridgeStateStore {
         }
 
         Bundle toBundle() {
-            Bundle b = new Bundle();
+            Bundle b = safeNewBundle();
+            if (b == null) return null;
             populate(wrapBundle(b));
             return b;
         }
@@ -1059,7 +1136,9 @@ final class BridgeStateStore {
                     item.isEvCharger,
                     item.evMaxKw,
                     item.evAvailableStalls,
-                    item.phone
+                    item.phone,
+                    item.reviewCount,
+                    item.price
             ));
             if (out.size() >= MAX_SEARCH_UI_ITEMS) {
                 break;
@@ -1126,6 +1205,22 @@ final class BridgeStateStore {
             }
         }
         return out;
+    }
+
+    private static final boolean BUNDLE_USABLE = checkBundleUsable();
+
+    private static boolean checkBundleUsable() {
+        try {
+            Bundle b = new Bundle();
+            b.putBoolean("_", true);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static Bundle safeNewBundle() {
+        return BUNDLE_USABLE ? new Bundle() : null;
     }
 
     private static String nonNull(String value, String fallback) {
