@@ -172,8 +172,10 @@ final class BridgeCapabilityRegistry {
             return false;
         }
         boolean structuralFailure = isStructuralReflectionError(error);
+        boolean transientTimeout = !structuralFailure && isTransientTimeoutError(error);
         boolean tripped = false;
         String tripReason = null;
+        int recentCount;
 
         synchronized (lock) {
             Entry e = entries.get(cap);
@@ -190,8 +192,9 @@ final class BridgeCapabilityRegistry {
                 e.recentErrorTimestamps.pollFirst();
             }
             e.recentErrorTimestamps.addLast(now);
+            recentCount = e.recentErrorTimestamps.size();
 
-            if (structuralFailure || e.recentErrorTimestamps.size() >= ERROR_THRESHOLD) {
+            if (structuralFailure || recentCount >= ERROR_THRESHOLD) {
                 e.enabled = false;
                 e.mode = MODE_DISABLED_CIRCUIT_OPEN;
                 tripReason = structuralFailure
@@ -202,7 +205,11 @@ final class BridgeCapabilityRegistry {
             }
         }
 
-        GlMapsCrashReporter.reportNonFatal(tripped ? ("circuit_trip:" + cap) : cap, error);
+        // Suppress first-time transient TimeoutException (e.g. main-thread startup contention) to avoid
+        // false-positive GL_MAPS_CRASH_REPORT broadcasts; still report repeated timeouts or real trips.
+        if (!transientTimeout || tripped || recentCount >= 2) {
+            GlMapsCrashReporter.reportNonFatal(tripped ? ("circuit_trip:" + cap) : cap, error);
+        }
 
         if (tripped) {
             ChangeListener cb = listener;
@@ -221,6 +228,19 @@ final class BridgeCapabilityRegistry {
         int depth = 0;
         while (cur != null && depth < 5) {
             if (cur instanceof ReflectiveOperationException || cur instanceof LinkageError) {
+                return true;
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    static boolean isTransientTimeoutError(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 5) {
+            if (cur instanceof java.util.concurrent.TimeoutException) {
                 return true;
             }
             cur = cur.getCause();

@@ -28,6 +28,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -37,7 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * Every reflection call is wrapped safely so errors never propagate into Google Maps.
  * Main-thread UI operations use {@link Handler} with a strict {@value #MAIN_THREAD_TIMEOUT_MS} ms timeout.
  */
-final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
+class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     private static final String TAG = "GlMapBridgeRuntime";
     private static final long MAIN_THREAD_TIMEOUT_MS = 2_000L;
     private static final long DIRECTIONS_TIMEOUT_MS = 6_000L;
@@ -57,6 +58,7 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     private final MapsSearchEngine.Backend searchBackend;
     private final AtomicReference<CompletableFuture<BridgeStateStore.SearchUiSnapshot>> pendingUiSearchFuture =
             new AtomicReference<>();
+    private final AtomicBoolean recentMainThreadTimeout = new AtomicBoolean(false);
     private volatile long uiSearchWaitTimeoutMs = DEFAULT_UI_SEARCH_WAIT_TIMEOUT_MS;
     private volatile NativeSearchUiTrigger nativeSearchUiTrigger = this::triggerNativeSearchUiDefault;
 
@@ -108,6 +110,18 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     @Override
     public boolean isActivityReady() {
         return activeFrwRef.get() != null;
+    }
+
+    boolean consumeRecentMainThreadTimeout() {
+        return recentMainThreadTimeout.getAndSet(false);
+    }
+
+    boolean peekRecentMainThreadTimeout() {
+        return recentMainThreadTimeout.get();
+    }
+
+    void markMainThreadTimeout() {
+        recentMainThreadTimeout.set(true);
     }
 
     // =========================================================================
@@ -591,6 +605,9 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                 return buildPlaceSnapshotFromIkq(ikq, nowMs);
             });
         } catch (Throwable t) {
+            if (BridgeCapabilityRegistry.isTransientTimeoutError(t)) {
+                recentMainThreadTimeout.set(true);
+            }
             capabilities.recordFailure(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ, t);
             return null;
         }
@@ -613,6 +630,9 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                 return syncSearchUiFromJgo(jgo, navSnap, nowMs, false);
             });
         } catch (Throwable t) {
+            if (BridgeCapabilityRegistry.isTransientTimeoutError(t)) {
+                recentMainThreadTimeout.set(true);
+            }
             capabilities.recordFailure(BridgeCapabilityRegistry.CAP_NATIVE_SEARCH_LIST_READ, t);
             return null;
         }

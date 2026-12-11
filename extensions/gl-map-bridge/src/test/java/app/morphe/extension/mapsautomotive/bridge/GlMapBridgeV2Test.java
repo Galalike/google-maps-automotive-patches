@@ -30,6 +30,7 @@ import java.util.Properties;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -779,6 +780,142 @@ public class GlMapBridgeV2Test {
         assertEquals("ปั๊ม ปตท. หน้าจอ", searchUi.items.get(0).name);
         assertEquals(140, searchUi.items.get(0).reviewCount);
         assertEquals("+6623334444", searchUi.items.get(0).phone);
+    }
+
+    @Test
+    public void firstTimeoutExceptionSuppressesNonFatalBroadcastUntilRepeated() {
+        AtomicLong now = new AtomicLong(60_000L);
+        BridgeCapabilityRegistry reg = new BridgeCapabilityRegistry();
+        reg.setClockForTest(now::get);
+        GlMapsCrashReporter.setClockForTest(now::get);
+
+        AtomicInteger nonFatalReports = new AtomicInteger(0);
+        GlMapsCrashReporter.setBroadcasterForTest(p -> nonFatalReports.incrementAndGet());
+
+        // 1st TimeoutException on placeDetailsRead -> suppressed (no false-positive crash report)
+        assertFalse(reg.recordFailure(
+                BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ,
+                new TimeoutException("Main thread busy on cold boot")
+        ));
+        assertTrue(reg.isEnabled(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ));
+        assertEquals(0, nonFatalReports.get());
+
+        // 2nd TimeoutException within 60s -> reported as repeated non-fatal failure
+        now.addAndGet(5_000L);
+        assertFalse(reg.recordFailure(
+                BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ,
+                new TimeoutException("Main thread still busy")
+        ));
+        assertTrue(reg.isEnabled(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ));
+        assertEquals(1, nonFatalReports.get());
+
+        // 3rd TimeoutException within 60s -> trips circuit and reports
+        now.addAndGet(5_000L);
+        assertTrue(reg.recordFailure(
+                BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ,
+                new TimeoutException("Main thread wedged")
+        ));
+        assertFalse(reg.isEnabled(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ));
+        assertEquals(BridgeCapabilityRegistry.MODE_DISABLED_CIRCUIT_OPEN,
+                reg.getMode(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ));
+        assertEquals(2, nonFatalReports.get());
+    }
+
+    @Test
+    public void handshakeReturnsImmediatelyFromCacheAndRetriesColdBootRefreshAsynchronously() throws Exception {
+        enableUiCapabilities();
+        AtomicInteger nonFatalReports = new AtomicInteger(0);
+        GlMapsCrashReporter.setBroadcasterForTest(p -> nonFatalReports.incrementAndGet());
+
+        BridgeCapabilityRegistry caps = GlMapBridgeService.getCapabilityRegistryForTest();
+        BridgeStateStore store = GlMapBridgeService.getStateStoreForTest();
+        store.updateNav(makeNav("ACTIVE", "r-cached", "บ้าน", "HOME", 1500, 180, 10_000L));
+
+        AtomicInteger placeReadAttempts = new AtomicInteger(0);
+        MapsRuntimeBridge slowColdBootBridge = new MapsRuntimeBridge(
+                caps,
+                store,
+                new MapsRouteOptionsController.Backend() {
+                    @Override public boolean setAvoidTolls(Application app, boolean avoidTolls) { return true; }
+                },
+                new MapsSearchEngine.Backend() {
+                    @Override
+                    public MapsSearchEngine.SearchHandle execute(
+                            Application app, String query, int limit,
+                            GlMapBridgeService.PlacePoint fallbackLocation, MapsSearchEngine.Callback callback
+                    ) {
+                        return () -> {};
+                    }
+                }
+        ) {
+            @Override
+            public boolean isActivityReady() {
+                return placeReadAttempts.get() >= 1;
+            }
+
+            @Override
+            BridgeStateStore.NavSnapshot readNavSnapshot(Application app, Object jdbOrNull, long nowMs) {
+                return null;
+            }
+
+            @Override
+            BridgeStateStore.EvSnapshot readEvSnapshot(Application app, Object jdbOrNull, BridgeStateStore.NavSnapshot nav, long nowMs) {
+                return null;
+            }
+
+            @Override
+            BridgeStateStore.VoiceSnapshot readVoiceGuidance(Application app, long nowMs) {
+                return null;
+            }
+
+            @Override
+            BridgeStateStore.PlaceSnapshot readPlaceDetailsSnapshot(Application app, long nowMs) {
+                int attempt = placeReadAttempts.incrementAndGet();
+                if (attempt == 1) {
+                    try {
+                        Thread.sleep(400L);
+                    } catch (InterruptedException ignored) {
+                    }
+                    markMainThreadTimeout();
+                    caps.recordFailure(BridgeCapabilityRegistry.CAP_PLACE_DETAILS_READ, new TimeoutException("2s timeout"));
+                    return null;
+                }
+                return new BridgeStateStore.PlaceSnapshot(
+                        true, "0x1:0x9", "7-Eleven", "สุขุมวิท", "Convenience store",
+                        13.73, 100.56, "+6621112222", 1, "24h", 4.5f, 10, "฿",
+                        100, 10, 0, 0, 0, new String[0], nowMs
+                );
+            }
+
+            @Override
+            BridgeStateStore.SearchUiSnapshot readVisibleSearchListSnapshot(BridgeStateStore.NavSnapshot navSnap, long nowMs) {
+                return null;
+            }
+        };
+
+        GlMapBridgeService.setRuntimeBridgeForTest(slowColdBootBridge);
+        GlMapBridgeService.setHandshakeRefreshRetryDelaysForTest(20L, 20L);
+
+        RecordingBridgeCallback cb = new RecordingBridgeCallback();
+        GlMapBridgeService.setBridgeEventObserverForTest(
+                (topic, payload) -> cb.onBridgeEvent(2, "nonce-k7n8", 1L, 1L, topic, payload)
+        );
+        cb.expectEvents(1);
+
+        long startNs = System.nanoTime();
+        GlMapBridgeService.performHandshake(null, 1000, 2, "nonce-k7n8", cb);
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+        assertTrue("Expected handshake() to return without blocking on 400ms reader, took " + elapsedMs + "ms",
+                elapsedMs < 250L);
+        assertNotNull("Expected cached nav in STATE_STORE immediately on handshake", store.getLatestNav());
+
+        // Cold-boot async retry should push the "place" event without triggering a 1st-timeout crash report
+        assertTrue("Expected async place event after retry", cb.awaitEvents(3, TimeUnit.SECONDS));
+        assertTrue(cb.topics.contains(BridgeStateStore.TOPIC_PLACE));
+        assertEquals("7-Eleven", store.getLatestPlace().name);
+        assertEquals(0, nonFatalReports.get());
+        assertTrue(placeReadAttempts.get() >= 2);
     }
 
     private static void enableUiCapabilities() {

@@ -1441,7 +1441,10 @@ final class BridgeStateStore {
     }
 
     Bundle buildSnapshotBundle(String[] topics) {
-        Bundle out = new Bundle();
+        Bundle out = safeNewBundle();
+        if (out == null) {
+            return null;
+        }
         String[] target = (topics == null || topics.length == 0) ? ALL_STATE_TOPICS : topics;
         synchronized (lock) {
             for (String topic : target) {

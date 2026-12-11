@@ -76,6 +76,9 @@ public final class GlMapBridgeService extends Service {
     private static volatile MapsRuntimeBridge runtimeBridge =
             new MapsRuntimeBridge(CAPABILITY_REGISTRY, STATE_STORE, routeOptionsBackend, searchBackend);
     private static volatile CommandRouter.CommandBackend commandBackend = runtimeBridge;
+    private static final int HANDSHAKE_REFRESH_MAX_RETRIES = 2;
+    private static final long[] DEFAULT_HANDSHAKE_RETRY_DELAYS_MS = new long[]{1_500L, 3_000L};
+    private static volatile long[] handshakeRefreshRetryDelaysMs = DEFAULT_HANDSHAKE_RETRY_DELAYS_MS;
     private static volatile long searchTimeoutMs = 12_000L;
 
     private static final ExecutorService DISPATCH_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -607,7 +610,20 @@ public final class GlMapBridgeService extends Service {
         routeOptionsBackend = new MapsRouteOptionsController.ReflectionBackend();
         runtimeBridge = new MapsRuntimeBridge(CAPABILITY_REGISTRY, STATE_STORE, routeOptionsBackend, searchBackend);
         commandBackend = runtimeBridge;
+        handshakeRefreshRetryDelaysMs = DEFAULT_HANDSHAKE_RETRY_DELAYS_MS;
         searchTimeoutMs = 12_000L;
+    }
+
+    static void setRuntimeBridgeForTest(MapsRuntimeBridge bridge) {
+        runtimeBridge = bridge != null ? bridge
+                : new MapsRuntimeBridge(CAPABILITY_REGISTRY, STATE_STORE, routeOptionsBackend, searchBackend);
+        commandBackend = runtimeBridge;
+    }
+
+    static void setHandshakeRefreshRetryDelaysForTest(long... delaysMs) {
+        handshakeRefreshRetryDelaysMs = (delaysMs != null && delaysMs.length > 0)
+                ? delaysMs
+                : DEFAULT_HANDSHAKE_RETRY_DELAYS_MS;
     }
 
     static void setSearchBackendForTest(MapsSearchEngine.Backend backend, long timeoutMs) {
@@ -887,12 +903,15 @@ public final class GlMapBridgeService extends Service {
         });
     }
 
-    private void refreshStateOnDemand(String[] topics) {
-        Application app = getApplication();
+    private static boolean refreshStateOnDemand(Application app, String[] topics) {
         long nowMs = System.currentTimeMillis();
         Set<String> req = (topics == null || topics.length == 0)
                 ? new HashSet<>(Arrays.asList(BridgeStateStore.ALL_STATE_TOPICS))
                 : new HashSet<>(Arrays.asList(topics));
+
+        runtimeBridge.consumeRecentMainThreadTimeout();
+        boolean uiTopicRequested = req.contains(BridgeStateStore.TOPIC_PLACE)
+                || req.contains(BridgeStateStore.TOPIC_SEARCH_UI);
 
         BridgeStateStore.NavSnapshot latestNav = STATE_STORE.getLatestNav();
         if (req.contains(BridgeStateStore.TOPIC_NAV) || req.contains(BridgeStateStore.TOPIC_EV)
@@ -915,13 +934,15 @@ public final class GlMapBridgeService extends Service {
                 }
             }
         }
+        boolean placeTimedOut = false;
         if (req.contains(BridgeStateStore.TOPIC_PLACE)) {
             BridgeStateStore.PlaceSnapshot livePlace = runtimeBridge.readPlaceDetailsSnapshot(app, nowMs);
+            placeTimedOut = runtimeBridge.peekRecentMainThreadTimeout();
             if (livePlace != null && STATE_STORE.updatePlace(livePlace)) {
                 emitBridgeEvent(BridgeStateStore.TOPIC_PLACE, livePlace.toBundle());
             }
         }
-        if (req.contains(BridgeStateStore.TOPIC_SEARCH_UI)) {
+        if (req.contains(BridgeStateStore.TOPIC_SEARCH_UI) && !placeTimedOut) {
             BridgeStateStore.SearchUiSnapshot previous = STATE_STORE.getLatestSearchUi();
             BridgeStateStore.SearchUiSnapshot visible = runtimeBridge.readVisibleSearchListSnapshot(latestNav, nowMs);
             if (visible != null && visible != previous) {
@@ -948,6 +969,47 @@ public final class GlMapBridgeService extends Service {
                 emitBridgeEvent(BridgeStateStore.TOPIC_SAVED_PLACES, liveSaved.toBundle());
             }
         }
+        boolean mainThreadTimedOut = runtimeBridge.consumeRecentMainThreadTimeout();
+        boolean coldBootPending = uiTopicRequested && !runtimeBridge.isActivityReady();
+        return mainThreadTimedOut || coldBootPending;
+    }
+
+    private static boolean isSessionActive(Session session) {
+        if (session == null) return false;
+        synchronized (STATE_LOCK) {
+            return activeSession == session;
+        }
+    }
+
+    private static void scheduleHandshakeRefreshAsync(
+            final Application app,
+            final Session session,
+            final int attempt
+    ) {
+        if (!isSessionActive(session)) {
+            return;
+        }
+        TELEMETRY_EXECUTOR.execute(() -> {
+            if (!isSessionActive(session)) {
+                return;
+            }
+            boolean needsRetry = false;
+            try {
+                needsRetry = refreshStateOnDemand(app, BridgeStateStore.ALL_STATE_TOPICS);
+            } catch (Throwable ignored) {
+            }
+            if (needsRetry && attempt < HANDSHAKE_REFRESH_MAX_RETRIES && isSessionActive(session)) {
+                long[] delays = handshakeRefreshRetryDelaysMs;
+                long delayMs = (delays != null && delays.length > 0)
+                        ? delays[Math.min(attempt, delays.length - 1)]
+                        : 1_500L;
+                SEARCH_EXECUTOR.schedule(
+                        () -> scheduleHandshakeRefreshAsync(app, session, attempt + 1),
+                        Math.max(0L, delayMs),
+                        TimeUnit.MILLISECONDS
+                );
+            }
+        });
     }
 
     static int negotiateProtocolVersion(int clientVersion) {
@@ -962,36 +1024,7 @@ public final class GlMapBridgeService extends Service {
         public Bundle handshake(int clientVersion, String nonce, IGlMapBridgeCallback callback)
                 throws RemoteException {
             int uid = verifyCaller();
-            GlMapsCrashReporter.recordAction("handshake");
-            int negotiated = negotiateProtocolVersion(clientVersion);
-            if (negotiated < VERSION_V1) {
-                return handshakeReply("UNSUPPORTED_VERSION", 0, null, null);
-            }
-            if (nonce == null || nonce.isEmpty() || nonce.length() > 128 || callback == null) {
-                throw new IllegalArgumentException("Invalid bridge session");
-            }
-            Session next = new Session(uid, nonce, negotiated, callback);
-            final DestinationSnapshot snapshot;
-            final MapsSearchEngine.SearchHandle cancelledSearch;
-            synchronized (STATE_LOCK) {
-                next.binder.linkToDeath(next, 0);
-                cancelledSearch = clearSessionLocked();
-                activeSession = next;
-                snapshot = currentDestination;
-            }
-            cancelHandleSafely(cancelledSearch);
-            if (snapshot != null) {
-                dispatchDestinationAsync(next, snapshot);
-            }
-            Bundle initialState = null;
-            if (negotiated >= 2) {
-                try {
-                    refreshStateOnDemand(BridgeStateStore.ALL_STATE_TOPICS);
-                    initialState = STATE_STORE.buildSnapshotBundle(BridgeStateStore.ALL_STATE_TOPICS);
-                } catch (Throwable ignored) {
-                }
-            }
-            return handshakeReply("OK", negotiated, snapshot, initialState);
+            return performHandshake(getApplication(), uid, clientVersion, nonce, callback);
         }
 
         @Override
@@ -1052,7 +1085,7 @@ public final class GlMapBridgeService extends Service {
                 requireSessionLocked(uid, nonce);
             }
             try {
-                refreshStateOnDemand(topics);
+                refreshStateOnDemand(getApplication(), topics);
             } catch (Throwable t) {
                 GlMapsCrashReporter.reportNonFatal("getStateSnapshot", t);
             }
@@ -1329,13 +1362,57 @@ public final class GlMapBridgeService extends Service {
                 && lon >= -180.0 && lon <= 180.0;
     }
 
+    static Bundle performHandshake(
+            Application app,
+            int uid,
+            int clientVersion,
+            String nonce,
+            IGlMapBridgeCallback callback
+    ) throws RemoteException {
+        GlMapsCrashReporter.recordAction("handshake");
+        int negotiated = negotiateProtocolVersion(clientVersion);
+        if (negotiated < VERSION_V1) {
+            return handshakeReply("UNSUPPORTED_VERSION", 0, null, null);
+        }
+        if (nonce == null || nonce.isEmpty() || nonce.length() > 128 || callback == null) {
+            throw new IllegalArgumentException("Invalid bridge session");
+        }
+        Session next = new Session(uid, nonce, negotiated, callback);
+        final DestinationSnapshot snapshot;
+        final MapsSearchEngine.SearchHandle cancelledSearch;
+        synchronized (STATE_LOCK) {
+            if (next.binder != null) {
+                next.binder.linkToDeath(next, 0);
+            }
+            cancelledSearch = clearSessionLocked();
+            activeSession = next;
+            snapshot = currentDestination;
+        }
+        cancelHandleSafely(cancelledSearch);
+        if (snapshot != null) {
+            dispatchDestinationAsync(next, snapshot);
+        }
+        Bundle initialState = null;
+        if (negotiated >= 2) {
+            try {
+                initialState = STATE_STORE.buildSnapshotBundle(BridgeStateStore.ALL_STATE_TOPICS);
+            } catch (Throwable ignored) {
+            }
+            scheduleHandshakeRefreshAsync(app, next, 0);
+        }
+        return handshakeReply("OK", negotiated, snapshot, initialState);
+    }
+
     static Bundle handshakeReply(
             String status,
             int negotiatedProtocolVersion,
             DestinationSnapshot snapshot,
             Bundle initialState
     ) {
-        Bundle result = new Bundle();
+        Bundle result = BridgeStateStore.safeNewBundle();
+        if (result == null) {
+            return null;
+        }
         result.putInt("version", VERSION_V1);
         result.putInt("protocolVersion", negotiatedProtocolVersion);
         result.putInt("serverMaxVersion", SERVER_MAX_VERSION);
