@@ -23,6 +23,7 @@ final class CommandRouter {
     static final String CMD_SELECT_ALTERNATE_ROUTE = "SELECT_ALTERNATE_ROUTE";
     static final String CMD_SET_VOICE_GUIDANCE = "SET_VOICE_GUIDANCE";
     static final String CMD_MAP_CAMERA = "MAP_CAMERA";
+    static final String CMD_GET_SAVED_PLACES = "GET_SAVED_PLACES";
 
     // Standard statuses
     static final String STATUS_OK = "OK";
@@ -99,6 +100,9 @@ final class CommandRouter {
     interface CommandBackend {
         CommandOutcome navigate(Application app, long commandId, double lat, double lon, String name, String placeId, String alias);
         CommandOutcome addStop(Application app, long commandId, double lat, double lon, String name, String placeId, String position);
+        default CommandOutcome addStop(Application app, long commandId, double lat, double lon, String name, String placeId, String alias, String position) {
+            return addStop(app, commandId, lat, lon, name, placeId, position);
+        }
         CommandOutcome removeStop(Application app, long commandId, int waypointIndex);
         CommandOutcome cancelNavigation(Application app, long commandId);
         CommandOutcome openNativeSearch(
@@ -128,6 +132,9 @@ final class CommandRouter {
         CommandOutcome selectAlternateRoute(Application app, long commandId, int routeIndex, String routeId);
         BridgeStateStore.VoiceSnapshot setVoiceGuidance(Application app, String mode);
         BridgeStateStore.CameraSnapshot controlMapCamera(Application app, String action, float zoomLevel);
+        default BridgeStateStore.SavedPlacesSnapshot getSavedPlaces(Application app, String query, String label, int limit) {
+            return BridgeStateStore.SavedPlacesSnapshot.unavailable("UNIMPLEMENTED", System.currentTimeMillis());
+        }
         boolean isActivityReady();
     }
 
@@ -183,6 +190,8 @@ final class CommandRouter {
                 return handleSetVoiceGuidance(app, commandId, args, backend);
             case CMD_MAP_CAMERA:
                 return handleMapCamera(app, commandId, args, backend);
+            case CMD_GET_SAVED_PLACES:
+                return handleGetSavedPlaces(app, commandId, args, backend);
             default:
                 return new CommandOutcome(commandId, cmd, STATUS_INVALID_ARGS, "UNKNOWN_COMMAND", null);
         }
@@ -203,7 +212,8 @@ final class CommandRouter {
         String name = args.getString("name", "").trim();
         String placeId = args.getString("placeId", "").trim();
         String alias = args.getString("alias", "").trim().toUpperCase(Locale.US);
-        if (!GlMapBridgeService.isValidWgs84(lat, lon) && placeId.isEmpty()) {
+        boolean hasAliasTarget = isValidAliasTarget(alias, name);
+        if (!GlMapBridgeService.isValidWgs84(lat, lon) && placeId.isEmpty() && !hasAliasTarget) {
             return new CommandOutcome(commandId, CMD_NAVIGATE, STATUS_INVALID_ARGS, "INVALID_DESTINATION", null);
         }
 
@@ -250,13 +260,15 @@ final class CommandRouter {
         double lon = args.getDouble("lon", Double.NaN);
         String name = args.getString("name", "").trim();
         String placeId = args.getString("placeId", "").trim();
+        String alias = args.getString("alias", "").trim().toUpperCase(Locale.US);
         String position = args.getString("position", "NEXT").trim().toUpperCase(Locale.US);
-        if (!GlMapBridgeService.isValidWgs84(lat, lon) && placeId.isEmpty()) {
+        boolean hasAliasTarget = isValidAliasTarget(alias, name);
+        if (!GlMapBridgeService.isValidWgs84(lat, lon) && placeId.isEmpty() && !hasAliasTarget) {
             return new CommandOutcome(commandId, CMD_ADD_STOP, STATUS_INVALID_ARGS, "INVALID_STOP_COORDS", null);
         }
 
         runAsync(commandId, CMD_ADD_STOP, BridgeCapabilityRegistry.CAP_ADD_WAYPOINT, sink, () ->
-                backend.addStop(app, commandId, lat, lon, name, placeId, position));
+                backend.addStop(app, commandId, lat, lon, name, placeId, alias, position));
         return new CommandOutcome(commandId, CMD_ADD_STOP, STATUS_ACCEPTED_ASYNC, "", null);
     }
 
@@ -545,6 +557,50 @@ final class CommandRouter {
         }
     }
 
+    private CommandOutcome handleGetSavedPlaces(
+            Application app,
+            long commandId,
+            ArgsReader args,
+            CommandBackend backend
+    ) {
+        if (!capabilities.isEnabled(BridgeCapabilityRegistry.CAP_SAVED_PLACES_READ)) {
+            return unsupported(commandId, CMD_GET_SAVED_PLACES, BridgeCapabilityRegistry.CAP_SAVED_PLACES_READ);
+        }
+        String query = args.getString("query", "").trim();
+        String label = args.getString("label", "").trim().toLowerCase(Locale.US);
+        int limit = args.getInt("limit", BridgeStateStore.MAX_SAVED_PLACES_ITEMS);
+        if (limit <= 0) {
+            limit = BridgeStateStore.MAX_SAVED_PLACES_ITEMS;
+        } else if (limit > BridgeStateStore.MAX_SAVED_PLACES_ITEMS) {
+            limit = BridgeStateStore.MAX_SAVED_PLACES_ITEMS;
+        }
+        try {
+            BridgeStateStore.SavedPlacesSnapshot snap = backend.getSavedPlaces(app, query, label, limit);
+            if (snap == null) {
+                return new CommandOutcome(commandId, CMD_GET_SAVED_PLACES, STATUS_EXECUTION_FAILED, "PERSONAL_PLACES_UNAVAILABLE", null);
+            }
+            if (!snap.available) {
+                String rc = snap.reasonCode.isEmpty() ? "PERSONAL_PLACES_UNAVAILABLE" : snap.reasonCode;
+                return new CommandOutcome(commandId, CMD_GET_SAVED_PLACES, STATUS_EXECUTION_FAILED, rc, safeToBundle(snap));
+            }
+            if (query.isEmpty() && label.isEmpty()) {
+                stateStore.updateSavedPlaces(snap);
+            }
+            return new CommandOutcome(commandId, CMD_GET_SAVED_PLACES, STATUS_OK, snap.reasonCode, safeToBundle(snap));
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_SAVED_PLACES_READ, t);
+            return new CommandOutcome(commandId, CMD_GET_SAVED_PLACES, STATUS_EXECUTION_FAILED, t.getClass().getSimpleName(), null);
+        }
+    }
+
+    private static boolean isValidAliasTarget(String alias, String name) {
+        if ("HOME".equals(alias) || "WORK".equals(alias)) {
+            return true;
+        }
+        return ("SAVED".equals(alias) || "STARRED".equals(alias) || "NICKNAME".equals(alias))
+                && name != null && !name.isEmpty();
+    }
+
     private interface AsyncWork {
         CommandOutcome run() throws Throwable;
     }
@@ -603,6 +659,14 @@ final class CommandRouter {
     }
 
     private static Bundle safeToBundle(BridgeStateStore.CameraSnapshot snap) {
+        try {
+            return snap.toBundle();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Bundle safeToBundle(BridgeStateStore.SavedPlacesSnapshot snap) {
         try {
             return snap.toBundle();
         } catch (Throwable ignored) {

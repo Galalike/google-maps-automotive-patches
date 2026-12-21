@@ -24,14 +24,16 @@ final class BridgeStateStore {
     static final String TOPIC_ROUTE_OPTIONS = "route_options";
     static final String TOPIC_VOICE = "voice";
     static final String TOPIC_CAMERA = "camera";
+    static final String TOPIC_SAVED_PLACES = "saved_places";
     static final String TOPIC_CAPABILITIES = "capabilities";
 
     static final String[] ALL_STATE_TOPICS = new String[]{
             TOPIC_NAV, TOPIC_EV, TOPIC_PLACE, TOPIC_SEARCH_UI,
-            TOPIC_ROUTE_OPTIONS, TOPIC_VOICE, TOPIC_CAMERA
+            TOPIC_ROUTE_OPTIONS, TOPIC_VOICE, TOPIC_CAMERA, TOPIC_SAVED_PLACES
     };
 
     static final int MAX_SEARCH_UI_ITEMS = 20;
+    static final int MAX_SAVED_PLACES_ITEMS = 50;
     static final int DEFAULT_TELEMETRY_INTERVAL_MS = 1_500;
     static final int MIN_TELEMETRY_INTERVAL_MS = 500;
     static final int DISTANCE_PUSH_THRESHOLD_M = 100;
@@ -843,6 +845,254 @@ final class BridgeStateStore {
         }
     }
 
+    static final class SavedPlaceItem {
+        final String name;
+        final String address;
+        final String label;
+        final double lat;
+        final double lon;
+        final String placeId;
+        final String listName;
+
+        SavedPlaceItem(
+                String name,
+                String address,
+                String label,
+                double lat,
+                double lon,
+                String placeId,
+                String listName
+        ) {
+            this.name = nonNull(name, "");
+            this.address = nonNull(address, "");
+            this.label = nonNull(label, "saved").toLowerCase(java.util.Locale.US);
+            boolean valid = GlMapBridgeService.isValidWgs84(lat, lon);
+            this.lat = valid ? lat : Double.NaN;
+            this.lon = valid ? lon : Double.NaN;
+            this.placeId = nonNull(placeId, "");
+            this.listName = nonNull(listName, "");
+        }
+
+        boolean sameContent(SavedPlaceItem other) {
+            if (other == null) return false;
+            return name.equals(other.name)
+                    && address.equals(other.address)
+                    && label.equals(other.label)
+                    && Double.doubleToLongBits(lat) == Double.doubleToLongBits(other.lat)
+                    && Double.doubleToLongBits(lon) == Double.doubleToLongBits(other.lon)
+                    && placeId.equals(other.placeId)
+                    && listName.equals(other.listName);
+        }
+    }
+
+    static final class SavedPlacesSnapshot {
+        final boolean signedIn;
+        final boolean available;
+        final String reasonCode;
+        final List<SavedPlaceItem> items;
+        final boolean hasHome;
+        final String homeName;
+        final String homeAddress;
+        final double homeLat;
+        final double homeLon;
+        final String homePlaceId;
+        final boolean hasWork;
+        final String workName;
+        final String workAddress;
+        final double workLat;
+        final double workLon;
+        final String workPlaceId;
+        final long updatedAtMs;
+
+        SavedPlacesSnapshot(
+                boolean signedIn,
+                boolean available,
+                String reasonCode,
+                List<SavedPlaceItem> rawItems,
+                SavedPlaceItem homeItem,
+                SavedPlaceItem workItem,
+                long updatedAtMs
+        ) {
+            this.signedIn = signedIn;
+            this.available = available;
+            List<SavedPlaceItem> capped = new ArrayList<>();
+            SavedPlaceItem resolvedHome = homeItem;
+            SavedPlaceItem resolvedWork = workItem;
+            if (rawItems != null) {
+                for (SavedPlaceItem item : rawItems) {
+                    if (item == null) continue;
+                    if (resolvedHome == null && "home".equals(item.label)) {
+                        resolvedHome = item;
+                    } else if (resolvedWork == null && "work".equals(item.label)) {
+                        resolvedWork = item;
+                    }
+                    if (capped.size() < MAX_SAVED_PLACES_ITEMS) {
+                        capped.add(item);
+                    }
+                }
+            }
+            this.items = Collections.unmodifiableList(capped);
+            this.hasHome = resolvedHome != null && GlMapBridgeService.isValidWgs84(resolvedHome.lat, resolvedHome.lon);
+            this.homeName = this.hasHome ? resolvedHome.name : "";
+            this.homeAddress = this.hasHome ? resolvedHome.address : "";
+            this.homeLat = this.hasHome ? resolvedHome.lat : Double.NaN;
+            this.homeLon = this.hasHome ? resolvedHome.lon : Double.NaN;
+            this.homePlaceId = this.hasHome ? resolvedHome.placeId : "";
+
+            this.hasWork = resolvedWork != null && GlMapBridgeService.isValidWgs84(resolvedWork.lat, resolvedWork.lon);
+            this.workName = this.hasWork ? resolvedWork.name : "";
+            this.workAddress = this.hasWork ? resolvedWork.address : "";
+            this.workLat = this.hasWork ? resolvedWork.lat : Double.NaN;
+            this.workLon = this.hasWork ? resolvedWork.lon : Double.NaN;
+            this.workPlaceId = this.hasWork ? resolvedWork.placeId : "";
+
+            String rc = nonNull(reasonCode, "");
+            if (rc.isEmpty() && available) {
+                if (!signedIn) {
+                    rc = "NOT_SIGNED_IN";
+                } else if (this.items.isEmpty()) {
+                    rc = "NO_SAVED_PLACES";
+                }
+            }
+            this.reasonCode = rc;
+            this.updatedAtMs = updatedAtMs;
+        }
+
+        static SavedPlacesSnapshot notSignedIn(long nowMs) {
+            return new SavedPlacesSnapshot(false, true, "NOT_SIGNED_IN", Collections.emptyList(), null, null, nowMs);
+        }
+
+        static SavedPlacesSnapshot unavailable(String reasonCode, long nowMs) {
+            return new SavedPlacesSnapshot(
+                    false,
+                    false,
+                    nonNull(reasonCode, "PERSONAL_PLACES_UNAVAILABLE"),
+                    Collections.emptyList(),
+                    null,
+                    null,
+                    nowMs
+            );
+        }
+
+        SavedPlacesSnapshot filter(String queryRaw, String labelRaw, int limit) {
+            if (!available || !signedIn) {
+                return this;
+            }
+            String q = nonNull(queryRaw, "").trim().toLowerCase(java.util.Locale.US);
+            String lbl = nonNull(labelRaw, "").trim().toLowerCase(java.util.Locale.US);
+            int max = Math.max(1, Math.min(limit <= 0 ? MAX_SAVED_PLACES_ITEMS : limit, MAX_SAVED_PLACES_ITEMS));
+            if (q.isEmpty() && lbl.isEmpty() && items.size() <= max) {
+                return this;
+            }
+            List<SavedPlaceItem> matched = new ArrayList<>();
+            for (SavedPlaceItem item : items) {
+                if (!lbl.isEmpty() && !lbl.equals(item.label)) {
+                    continue;
+                }
+                if (!q.isEmpty()) {
+                    boolean hit = item.name.toLowerCase(java.util.Locale.US).contains(q)
+                            || item.address.toLowerCase(java.util.Locale.US).contains(q)
+                            || item.label.contains(q)
+                            || item.listName.toLowerCase(java.util.Locale.US).contains(q);
+                    if (!hit) continue;
+                }
+                matched.add(item);
+                if (matched.size() >= max) break;
+            }
+            SavedPlaceItem homeItem = hasHome
+                    ? new SavedPlaceItem(homeName, homeAddress, "home", homeLat, homeLon, homePlaceId, "")
+                    : null;
+            SavedPlaceItem workItem = hasWork
+                    ? new SavedPlaceItem(workName, workAddress, "work", workLat, workLon, workPlaceId, "")
+                    : null;
+            String rc = matched.isEmpty()
+                    ? (items.isEmpty() ? "NO_SAVED_PLACES" : "NO_MATCH")
+                    : "";
+            return new SavedPlacesSnapshot(signedIn, available, rc, matched, homeItem, workItem, updatedAtMs);
+        }
+
+        boolean sameContent(SavedPlacesSnapshot other) {
+            if (other == null) return false;
+            if (signedIn != other.signedIn
+                    || available != other.available
+                    || !reasonCode.equals(other.reasonCode)
+                    || hasHome != other.hasHome
+                    || !homeName.equals(other.homeName)
+                    || !homeAddress.equals(other.homeAddress)
+                    || Double.doubleToLongBits(homeLat) != Double.doubleToLongBits(other.homeLat)
+                    || Double.doubleToLongBits(homeLon) != Double.doubleToLongBits(other.homeLon)
+                    || !homePlaceId.equals(other.homePlaceId)
+                    || hasWork != other.hasWork
+                    || !workName.equals(other.workName)
+                    || !workAddress.equals(other.workAddress)
+                    || Double.doubleToLongBits(workLat) != Double.doubleToLongBits(other.workLat)
+                    || Double.doubleToLongBits(workLon) != Double.doubleToLongBits(other.workLon)
+                    || !workPlaceId.equals(other.workPlaceId)
+                    || items.size() != other.items.size()) {
+                return false;
+            }
+            for (int i = 0; i < items.size(); i++) {
+                if (!items.get(i).sameContent(other.items.get(i))) return false;
+            }
+            return true;
+        }
+
+        void populate(BundleWriter w) {
+            int n = items.size();
+            String[] names = new String[n];
+            String[] addresses = new String[n];
+            String[] labels = new String[n];
+            double[] lats = new double[n];
+            double[] lons = new double[n];
+            String[] placeIds = new String[n];
+            String[] listNames = new String[n];
+            for (int i = 0; i < n; i++) {
+                SavedPlaceItem it = items.get(i);
+                names[i] = it.name;
+                addresses[i] = it.address;
+                labels[i] = it.label;
+                lats[i] = it.lat;
+                lons[i] = it.lon;
+                placeIds[i] = it.placeId;
+                listNames[i] = it.listName;
+            }
+            w.putInt("schemaVersion", SCHEMA_VERSION);
+            w.putLong("updatedAtMs", updatedAtMs);
+            w.putBoolean("signedIn", signedIn);
+            w.putBoolean("available", available);
+            w.putString("reasonCode", reasonCode);
+            w.putInt("totalCount", n);
+
+            w.putBoolean("hasHome", hasHome);
+            w.putString("homeName", homeName);
+            w.putString("homeAddress", homeAddress);
+            w.putDouble("homeLat", homeLat);
+            w.putDouble("homeLon", homeLon);
+            w.putString("homePlaceId", homePlaceId);
+
+            w.putBoolean("hasWork", hasWork);
+            w.putString("workName", workName);
+            w.putString("workAddress", workAddress);
+            w.putDouble("workLat", workLat);
+            w.putDouble("workLon", workLon);
+            w.putString("workPlaceId", workPlaceId);
+
+            w.putStringArray("names", names);
+            w.putStringArray("addresses", addresses);
+            w.putStringArray("labels", labels);
+            w.putDoubleArray("lats", lats);
+            w.putDoubleArray("lons", lons);
+            w.putStringArray("placeIds", placeIds);
+            w.putStringArray("listNames", listNames);
+        }
+
+        Bundle toBundle() {
+            Bundle b = new Bundle();
+            populate(wrapBundle(b));
+            return b;
+        }
+    }
+
     static final class NavUpdateDecision {
         final boolean shouldEmit;
         final boolean includePolyline;
@@ -870,6 +1120,7 @@ final class BridgeStateStore {
     private RouteOptionsSnapshot latestRouteOptions;
     private VoiceSnapshot latestVoice;
     private CameraSnapshot latestCamera;
+    private SavedPlacesSnapshot latestSavedPlaces;
 
     void setClockForTest(Clock testClock) {
         this.clock = testClock != null ? testClock : System::currentTimeMillis;
@@ -887,6 +1138,7 @@ final class BridgeStateStore {
             latestRouteOptions = null;
             latestVoice = null;
             latestCamera = null;
+            latestSavedPlaces = null;
             listEpochGen.set(0L);
         }
     }
@@ -1065,6 +1317,23 @@ final class BridgeStateStore {
         }
     }
 
+    boolean updateSavedPlaces(SavedPlacesSnapshot candidate) {
+        if (candidate == null) return false;
+        synchronized (lock) {
+            if (candidate.sameContent(latestSavedPlaces)) {
+                return false;
+            }
+            latestSavedPlaces = candidate;
+            return true;
+        }
+    }
+
+    SavedPlacesSnapshot getLatestSavedPlaces() {
+        synchronized (lock) {
+            return latestSavedPlaces;
+        }
+    }
+
     /**
      * Enriches and filters search items against the remaining active blue route polyline (AC-2).
      * Drops items behind the vehicle when {@code aheadOnly=true}, or exceeding
@@ -1198,6 +1467,9 @@ final class BridgeStateStore {
                         break;
                     case TOPIC_CAMERA:
                         if (latestCamera != null) out.putBundle(TOPIC_CAMERA, latestCamera.toBundle());
+                        break;
+                    case TOPIC_SAVED_PLACES:
+                        if (latestSavedPlaces != null) out.putBundle(TOPIC_SAVED_PLACES, latestSavedPlaces.toBundle());
                         break;
                     default:
                         break;

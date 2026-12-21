@@ -941,6 +941,13 @@ public final class GlMapBridgeService extends Service {
                 emitBridgeEvent(BridgeStateStore.TOPIC_VOICE, liveVoice.toBundle());
             }
         }
+        if (req.contains(BridgeStateStore.TOPIC_SAVED_PLACES)
+                && CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_SAVED_PLACES_READ)) {
+            BridgeStateStore.SavedPlacesSnapshot liveSaved = runtimeBridge.readSavedPlacesSnapshot(app, nowMs);
+            if (liveSaved != null && STATE_STORE.updateSavedPlaces(liveSaved)) {
+                emitBridgeEvent(BridgeStateStore.TOPIC_SAVED_PLACES, liveSaved.toBundle());
+            }
+        }
     }
 
     static int negotiateProtocolVersion(int clientVersion) {

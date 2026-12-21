@@ -199,6 +199,12 @@ val glMapBridgeOverlayPatch = bytecodePatch(
             verifyMapCameraSchema()
         }
         BridgeOverlaySymbolState.recordFeature("mapCameraControl", cameraOk, if (cameraOk) "" else "SCHEMA_DRIFT")
+
+        // 8. Saved Places / Home / Work (fkt.kY pvn + ptn + pyo + pxj + ajfk + ikq.a)
+        val savedPlacesOk = runFeatureCheck("savedPlacesRead", strict) {
+            verifySavedPlacesSchema()
+        }
+        BridgeOverlaySymbolState.recordFeature("savedPlacesRead", savedPlacesOk, if (savedPlacesOk) "" else "SCHEMA_DRIFT")
     }
 }
 
@@ -821,4 +827,43 @@ private fun BytecodePatchContext.verifyMapCameraSchema() {
     requireClass(tag, "Liqx;")
 
     bridgeOverlayLogger.info("GL Map Bridge v2: verified mapCameraControl schema (gan/iif/ija/iqx)")
+}
+
+private fun BytecodePatchContext.verifySavedPlacesSchema() {
+    val tag = "savedPlacesRead"
+    val fkt = requireClass(tag, "Lfkt;")
+    requireField(tag, fkt, "kY")
+
+    val pvn = requireClass(tag, "Lpvn;")
+    requireField(tag, pvn, "f", "Labpy;")
+    requireField(tag, pvn, "a", "Lalmf;")
+    requireMethod(tag, pvn, "s", emptyList(), "Z")
+
+    val ptn = requireClass(tag, "Lptn;")
+    requireMethod(tag, ptn, "c", emptyList(), "Labpy;")
+
+    val pxj = requireClass(tag, "Lpxj;")
+    requireField(tag, pxj, "b", "Lajfk;")
+    requireField(tag, pxj, "d", "Lugz;")
+    requireField(tag, pxj, "e", "Ljava/lang/String;")
+    requireField(tag, pxj, "f", "Luhg;")
+    requireField(tag, pxj, "g", "Ljava/lang/String;")
+    requireMethod(tag, pxj, "f", listOf("Landroid/content/Context;"), "Ljava/lang/String;")
+
+    val pyo = requireClass(tag, "Lpyo;")
+    requireField(tag, pyo, "a", "Lugz;")
+    requireField(tag, pyo, "c", "Luhg;")
+    requireField(tag, pyo, "d", "Ljava/lang/String;")
+    requireField(tag, pyo, "e", "Ljava/lang/String;")
+    requireField(tag, pyo, "f", "Z")
+    requireField(tag, pyo, "g", "Lajfk;")
+    requireField(tag, pyo, "j", "Ljava/lang/String;")
+    requireField(tag, pyo, "m", "Labrf;")
+
+    val ajfk = requireClass(tag, "Lajfk;")
+    requireField(tag, ajfk, "h", "I")
+
+    requireMethod(tag, requireClass(tag, "Likq;"), "a", listOf("Lpxj;", "Ljava/lang/String;"), "Likq;")
+
+    bridgeOverlayLogger.info("GL Map Bridge v2: verified savedPlacesRead schema (fkt.kY/pvn/ptn/pxj/pyo/ajfk/ikq.a)")
 }

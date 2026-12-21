@@ -50,6 +50,7 @@ final class BridgeCapabilityRegistry {
     static final String CAP_SELECT_ALTERNATE_ROUTE = "selectAlternateRoute";
     static final String CAP_VOICE_GUIDANCE_CONTROL = "voiceGuidanceControl";
     static final String CAP_MAP_CAMERA_CONTROL = "mapCameraControl";
+    static final String CAP_SAVED_PLACES_READ = "savedPlacesRead";
 
     static final String[] ALL_CAPABILITIES = new String[]{
             CAP_ROUTE_SYNC,
@@ -71,7 +72,8 @@ final class BridgeCapabilityRegistry {
             CAP_ROUTE_OPTIONS_FULL,
             CAP_SELECT_ALTERNATE_ROUTE,
             CAP_VOICE_GUIDANCE_CONTROL,
-            CAP_MAP_CAMERA_CONTROL
+            CAP_MAP_CAMERA_CONTROL,
+            CAP_SAVED_PLACES_READ
     };
 
     static final int ERROR_THRESHOLD = 3;

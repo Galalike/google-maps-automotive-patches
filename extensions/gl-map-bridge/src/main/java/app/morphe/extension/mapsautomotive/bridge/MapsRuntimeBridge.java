@@ -785,8 +785,384 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     }
 
     // =========================================================================
-    // CommandBackend Implementation (10 Native Commands)
+    // Tier 1 Reader: Saved Places (Home / Work / Nicknames / Starred / Lists)
     // =========================================================================
+
+    BridgeStateStore.SavedPlacesSnapshot readSavedPlacesSnapshot(Application app, long nowMs) {
+        if (!capabilities.isEnabled(BridgeCapabilityRegistry.CAP_SAVED_PLACES_READ)) {
+            return BridgeStateStore.SavedPlacesSnapshot.unavailable("CAPABILITY_DISABLED", nowMs);
+        }
+        try {
+            Object fkt = getFkt(app);
+            if (fkt == null) {
+                return BridgeStateStore.SavedPlacesSnapshot.unavailable("NOT_READY", nowMs);
+            }
+            Object pvn = getSingleton(app, fkt, BridgeSymbols.get("fkt.pvn", "kY"));
+            if (pvn == null) {
+                return BridgeStateStore.SavedPlacesSnapshot.unavailable("NOT_READY", nowMs);
+            }
+            return readSavedPlacesFromPvn(pvn, app, nowMs);
+        } catch (Throwable t) {
+            capabilities.recordFailure(BridgeCapabilityRegistry.CAP_SAVED_PLACES_READ, t);
+            return BridgeStateStore.SavedPlacesSnapshot.unavailable(t.getClass().getSimpleName(), nowMs);
+        }
+    }
+
+    static BridgeStateStore.SavedPlacesSnapshot readSavedPlacesFromPvn(Object pvn, Context ctx, long nowMs)
+            throws Exception {
+        if (pvn == null) {
+            return BridgeStateStore.SavedPlacesSnapshot.unavailable("NOT_READY", nowMs);
+        }
+        boolean signedIn = Boolean.TRUE.equals(resolveMethod(pvn.getClass(), "s").invoke(pvn));
+        if (!signedIn) {
+            return BridgeStateStore.SavedPlacesSnapshot.notSignedIn(nowMs);
+        }
+
+        List<BridgeStateStore.SavedPlaceItem> homes = new ArrayList<>(1);
+        List<BridgeStateStore.SavedPlaceItem> works = new ArrayList<>(1);
+        List<BridgeStateStore.SavedPlaceItem> nicknames = new ArrayList<>();
+        List<BridgeStateStore.SavedPlaceItem> starred = new ArrayList<>();
+        List<BridgeStateStore.SavedPlaceItem> savedList = new ArrayList<>();
+        java.util.Set<String> seenKeys = new java.util.HashSet<>();
+
+        // 1. Read in-memory Home / Work / Nickname aliases from pvn.f (Collection<pxj>)
+        Object rawAliases = resolveOptionalFieldValue(pvn, "f");
+        if (rawAliases instanceof Iterable<?>) {
+            for (Object pxj : (Iterable<?>) rawAliases) {
+                if (pxj == null) continue;
+                BridgeStateStore.SavedPlaceItem item = extractSavedPlaceFromPxj(pxj, ctx);
+                if (item == null) continue;
+                addDeduplicatedSavedPlace(item, homes, works, nicknames, starred, savedList, seenKeys);
+            }
+        }
+
+        // 2. Read unified personal places (Home / Work / Nicknames / Starred / Saved Lists) from pvn.a.b().c()
+        try {
+            Object ptnProvider = resolveOptionalFieldValue(pvn, "a");
+            Object ptn = ptnProvider != null ? invokeNoArgSafely(ptnProvider, "b") : null;
+            Object rawPyoList = ptn != null ? invokeNoArgSafely(ptn, "c") : null;
+            if (rawPyoList instanceof Iterable<?>) {
+                for (Object pyo : (Iterable<?>) rawPyoList) {
+                    if (pyo == null) continue;
+                    BridgeStateStore.SavedPlaceItem item = extractSavedPlaceFromPyo(pyo);
+                    if (item == null) continue;
+                    addDeduplicatedSavedPlace(item, homes, works, nicknames, starred, savedList, seenKeys);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Keep pvn.f Home/Work/Nickname results even if ptn is not warmed up yet.
+        }
+
+        List<BridgeStateStore.SavedPlaceItem> ordered = new ArrayList<>(
+                homes.size() + works.size() + nicknames.size() + starred.size() + savedList.size());
+        ordered.addAll(homes);
+        ordered.addAll(works);
+        ordered.addAll(nicknames);
+        ordered.addAll(starred);
+        ordered.addAll(savedList);
+
+        BridgeStateStore.SavedPlaceItem homeItem = homes.isEmpty() ? null : homes.get(0);
+        BridgeStateStore.SavedPlaceItem workItem = works.isEmpty() ? null : works.get(0);
+        return new BridgeStateStore.SavedPlacesSnapshot(
+                true,
+                true,
+                "",
+                ordered,
+                homeItem,
+                workItem,
+                nowMs
+        );
+    }
+
+    private static void addDeduplicatedSavedPlace(
+            BridgeStateStore.SavedPlaceItem item,
+            List<BridgeStateStore.SavedPlaceItem> homes,
+            List<BridgeStateStore.SavedPlaceItem> works,
+            List<BridgeStateStore.SavedPlaceItem> nicknames,
+            List<BridgeStateStore.SavedPlaceItem> starred,
+            List<BridgeStateStore.SavedPlaceItem> savedList,
+            java.util.Set<String> seenKeys
+    ) {
+        if ("home".equals(item.label)) {
+            if (!homes.isEmpty()) return;
+            homes.add(item);
+            seenKeys.add(savedPlaceDedupKey(item));
+            return;
+        }
+        if ("work".equals(item.label)) {
+            if (!works.isEmpty()) return;
+            works.add(item);
+            seenKeys.add(savedPlaceDedupKey(item));
+            return;
+        }
+        String key = savedPlaceDedupKey(item);
+        if (!seenKeys.add(key)) return;
+        if ("nickname".equals(item.label)) {
+            nicknames.add(item);
+        } else if ("starred".equals(item.label)) {
+            starred.add(item);
+        } else {
+            savedList.add(item);
+        }
+    }
+
+    private static String savedPlaceDedupKey(BridgeStateStore.SavedPlaceItem item) {
+        if (!item.placeId.isEmpty()) {
+            return "pid:" + item.placeId;
+        }
+        long latE5 = Math.round(item.lat * 100_000.0);
+        long lonE5 = Math.round(item.lon * 100_000.0);
+        return "geo:" + latE5 + "," + lonE5 + ":" + item.name.toLowerCase(Locale.US);
+    }
+
+    private static BridgeStateStore.SavedPlaceItem extractSavedPlaceFromPxj(Object pxj, Context ctx) {
+        Object ajfk = resolveOptionalFieldValue(pxj, "b");
+        String label = mapAliasEnumToLabel(ajfk);
+        if (label == null) return null;
+        Object uhg = resolveOptionalFieldValue(pxj, "f");
+        double[] coords = extractUhgCoords(uhg);
+        if (coords == null) return null;
+
+        String address = asTrimmedString(resolveOptionalFieldValue(pxj, "e"));
+        String nickname = asTrimmedString(resolveOptionalFieldValue(pxj, "g"));
+        String name = "";
+        if ("nickname".equals(label) && !nickname.isEmpty()) {
+            name = nickname;
+        } else if (ctx != null) {
+            try {
+                Method fMethod = resolveMethod(pxj.getClass(), "f", Context.class);
+                Object res = fMethod.invoke(pxj, ctx);
+                if (res instanceof String) {
+                    name = ((String) res).trim();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (name.isEmpty()) {
+            if ("home".equals(label)) name = "Home";
+            else if ("work".equals(label)) name = "Work";
+            else name = !nickname.isEmpty() ? nickname : address;
+        }
+        String placeId = extractUgzPlaceId(resolveOptionalFieldValue(pxj, "d"));
+        return new BridgeStateStore.SavedPlaceItem(name, address, label, coords[0], coords[1], placeId, "");
+    }
+
+    private static BridgeStateStore.SavedPlaceItem extractSavedPlaceFromPyo(Object pyo) {
+        Object uhg = resolveOptionalFieldValue(pyo, "c");
+        double[] coords = extractUhgCoords(uhg);
+        if (coords == null) return null;
+
+        Object ajfk = resolveOptionalFieldValue(pyo, "g");
+        String aliasLabel = mapAliasEnumToLabel(ajfk);
+        boolean isStarred = readBooleanField(pyo, "f", false);
+        Object savedListsObj = resolveOptionalFieldValue(pyo, "m");
+        boolean hasSavedList = (savedListsObj instanceof java.util.Collection<?>)
+                && !((java.util.Collection<?>) savedListsObj).isEmpty();
+        Object savedItemsObj = resolveOptionalFieldValue(pyo, "i");
+        boolean hasSavedItems = (savedItemsObj instanceof java.util.Collection<?>)
+                && !((java.util.Collection<?>) savedItemsObj).isEmpty();
+
+        String label;
+        if (aliasLabel != null) {
+            label = aliasLabel;
+        } else if (isStarred) {
+            label = "starred";
+        } else if (hasSavedList || hasSavedItems) {
+            label = "saved";
+        } else {
+            return null;
+        }
+
+        String primary = asTrimmedString(resolveOptionalFieldValue(pyo, "d"));
+        String secondary = asTrimmedString(resolveOptionalFieldValue(pyo, "e"));
+        String nickname = asTrimmedString(resolveOptionalFieldValue(pyo, "j"));
+        String name;
+        String address;
+        if ("home".equals(label)) {
+            name = "Home";
+            address = !primary.isEmpty() ? primary : secondary;
+        } else if ("work".equals(label)) {
+            name = "Work";
+            address = !primary.isEmpty() ? primary : secondary;
+        } else if ("nickname".equals(label)) {
+            name = !nickname.isEmpty() ? nickname : primary;
+            address = !secondary.isEmpty() ? secondary : (!primary.equals(name) ? primary : "");
+        } else {
+            name = !primary.isEmpty() ? primary : secondary;
+            address = !secondary.isEmpty() && !secondary.equals(name) ? secondary : "";
+        }
+        if (name.isEmpty()) return null;
+
+        String placeId = extractUgzPlaceId(resolveOptionalFieldValue(pyo, "a"));
+        String listName = extractFirstListName(savedListsObj);
+        return new BridgeStateStore.SavedPlaceItem(name, address, label, coords[0], coords[1], placeId, listName);
+    }
+
+    private static String mapAliasEnumToLabel(Object ajfk) {
+        if (ajfk == null) return null;
+        if (ajfk instanceof Enum<?>) {
+            String enumName = ((Enum<?>) ajfk).name();
+            if ("HOME".equals(enumName)) return "home";
+            if ("WORK".equals(enumName)) return "work";
+            if ("NICKNAME".equals(enumName)) return "nickname";
+        }
+        int code = readIntField(ajfk, "h", -1);
+        if (code == 0) return "home";
+        if (code == 1) return "work";
+        if (code == 3) return "nickname";
+        return null;
+    }
+
+    private static double[] extractUhgCoords(Object uhg) {
+        if (uhg == null) return null;
+        try {
+            double lat = resolveField(uhg.getClass(), "a").getDouble(uhg);
+            double lon = resolveField(uhg.getClass(), "b").getDouble(uhg);
+            if (GlMapBridgeService.isValidWgs84(lat, lon)) {
+                return new double[]{lat, lon};
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String extractUgzPlaceId(Object ugz) {
+        if (ugz == null) return "";
+        try {
+            long c = resolveField(ugz.getClass(), "c").getLong(ugz);
+            if (c == 0L) return "";
+            String s = ugz.toString();
+            return s != null ? s.trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String extractFirstListName(Object savedListsObj) {
+        if (!(savedListsObj instanceof Iterable<?>)) return "";
+        for (Object entry : (Iterable<?>) savedListsObj) {
+            if (entry == null) continue;
+            // qaj or wrapper object may expose title via e() or field
+            Object title = invokeNoArgSafely(entry, "e");
+            if (title instanceof String && !((String) title).trim().isEmpty()) {
+                return ((String) title).trim();
+            }
+            Object listRef = invokeNoArgSafely(entry, "c");
+            if (listRef != null) {
+                Object listTitle = invokeNoArgSafely(listRef, "e");
+                if (listTitle instanceof String && !((String) listTitle).trim().isEmpty()) {
+                    return ((String) listTitle).trim();
+                }
+            }
+        }
+        return "";
+    }
+
+    private static boolean readBooleanField(Object obj, String fieldName, boolean fallback) {
+        if (obj == null) return fallback;
+        try {
+            return resolveField(obj.getClass(), fieldName).getBoolean(obj);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private Object findPxjForAlias(Application app, String aliasUpper) {
+        if (app == null || (!"HOME".equals(aliasUpper) && !"WORK".equals(aliasUpper))) {
+            return null;
+        }
+        try {
+            Object fkt = getFkt(app);
+            Object pvn = fkt != null ? getSingleton(app, fkt, BridgeSymbols.get("fkt.pvn", "kY")) : null;
+            if (pvn == null) return null;
+            Object rawAliases = resolveOptionalFieldValue(pvn, "f");
+            if (!(rawAliases instanceof Iterable<?>)) return null;
+            String want = aliasUpper.toLowerCase(Locale.US);
+            for (Object pxj : (Iterable<?>) rawAliases) {
+                if (pxj == null) continue;
+                String lbl = mapAliasEnumToLabel(resolveOptionalFieldValue(pxj, "b"));
+                if (want.equals(lbl)) {
+                    return pxj;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private Object createIkqFromPxj(Application app, Object pxj, String fallbackLabel) {
+        if (app == null || pxj == null) return null;
+        try {
+            ClassLoader cl = app.getClassLoader();
+            Class<?> pxjClass = cl.loadClass("pxj");
+            Class<?> ikqClass = cl.loadClass("ikq");
+            String label = fallbackLabel != null ? fallbackLabel : "";
+            try {
+                Method fMethod = resolveMethod(pxjClass, "f", Context.class);
+                Object res = fMethod.invoke(pxj, app);
+                if (res instanceof String && !((String) res).trim().isEmpty()) {
+                    label = ((String) res).trim();
+                }
+            } catch (Throwable ignored) {
+            }
+            Method makeDest = resolveMethod(ikqClass, "a", pxjClass, String.class);
+            return makeDest.invoke(null, pxj, label);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static BridgeStateStore.SavedPlaceItem findSavedPlaceItem(
+            BridgeStateStore.SavedPlacesSnapshot snap,
+            String aliasUpper,
+            String nameQuery
+    ) {
+        if (snap == null || !snap.available || !snap.signedIn) return null;
+        if ("HOME".equals(aliasUpper)) {
+            if (!snap.hasHome) return null;
+            return new BridgeStateStore.SavedPlaceItem(
+                    snap.homeName, snap.homeAddress, "home", snap.homeLat, snap.homeLon, snap.homePlaceId, "");
+        }
+        if ("WORK".equals(aliasUpper)) {
+            if (!snap.hasWork) return null;
+            return new BridgeStateStore.SavedPlaceItem(
+                    snap.workName, snap.workAddress, "work", snap.workLat, snap.workLon, snap.workPlaceId, "");
+        }
+        String q = nameQuery != null ? nameQuery.trim().toLowerCase(Locale.US) : "";
+        if (q.isEmpty()) return null;
+        String labelFilter = ("STARRED".equals(aliasUpper) || "NICKNAME".equals(aliasUpper))
+                ? aliasUpper.toLowerCase(Locale.US)
+                : "";
+        BridgeStateStore.SavedPlaceItem containsMatch = null;
+        for (BridgeStateStore.SavedPlaceItem item : snap.items) {
+            if (!labelFilter.isEmpty() && !labelFilter.equals(item.label)) continue;
+            String n = item.name.toLowerCase(Locale.US);
+            String a = item.address.toLowerCase(Locale.US);
+            if (n.equals(q)) return item;
+            if (containsMatch == null && (n.contains(q) || a.contains(q))) {
+                containsMatch = item;
+            }
+        }
+        return containsMatch;
+    }
+
+    // =========================================================================
+    // CommandBackend Implementation (11 Native Commands)
+    // =========================================================================
+
+    @Override
+    public BridgeStateStore.SavedPlacesSnapshot getSavedPlaces(
+            Application app,
+            String query,
+            String label,
+            int limit
+    ) {
+        BridgeStateStore.SavedPlacesSnapshot snap = readSavedPlacesSnapshot(app, System.currentTimeMillis());
+        if (snap == null) {
+            return BridgeStateStore.SavedPlacesSnapshot.unavailable("PERSONAL_PLACES_UNAVAILABLE", System.currentTimeMillis());
+        }
+        return snap.filter(query, label, limit);
+    }
 
     @Override
     public CommandRouter.CommandOutcome navigate(
@@ -798,8 +1174,57 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             String placeId,
             String alias
     ) {
+        double targetLat = lat;
+        double targetLon = lon;
+        String targetName = name;
+        String targetPlaceId = placeId;
+        String aliasUpper = alias != null ? alias.trim().toUpperCase(Locale.US) : "";
+        Object resolvedPxj = null;
+
+        if (!GlMapBridgeService.isValidWgs84(targetLat, targetLon)
+                && (targetPlaceId == null || targetPlaceId.isEmpty())
+                && !aliasUpper.isEmpty()) {
+            BridgeStateStore.SavedPlacesSnapshot savedSnap = readSavedPlacesSnapshot(app, System.currentTimeMillis());
+            if (savedSnap == null || !savedSnap.available) {
+                return new CommandRouter.CommandOutcome(
+                        commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_EXECUTION_FAILED,
+                        savedSnap != null && !savedSnap.reasonCode.isEmpty()
+                                ? savedSnap.reasonCode
+                                : "PERSONAL_PLACES_UNAVAILABLE",
+                        null);
+            }
+            if (!savedSnap.signedIn) {
+                return new CommandRouter.CommandOutcome(
+                        commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_EXECUTION_FAILED,
+                        "NOT_SIGNED_IN", null);
+            }
+            BridgeStateStore.SavedPlaceItem matched = findSavedPlaceItem(savedSnap, aliasUpper, targetName);
+            if (matched == null) {
+                String notFoundCode = "HOME".equals(aliasUpper)
+                        ? "HOME_NOT_SET"
+                        : ("WORK".equals(aliasUpper) ? "WORK_NOT_SET" : "SAVED_PLACE_NOT_FOUND");
+                return new CommandRouter.CommandOutcome(
+                        commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_EXECUTION_FAILED,
+                        notFoundCode, null);
+            }
+            targetLat = matched.lat;
+            targetLon = matched.lon;
+            if (targetName == null || targetName.isEmpty()) {
+                targetName = matched.name;
+            }
+            targetPlaceId = matched.placeId;
+            if ("HOME".equals(aliasUpper) || "WORK".equals(aliasUpper)) {
+                resolvedPxj = findPxjForAlias(app, aliasUpper);
+            }
+        }
+
         try {
-            Object ikq = createIkq(app, lat, lon, name, placeId);
+            Object ikq = resolvedPxj != null
+                    ? createIkqFromPxj(app, resolvedPxj, targetName)
+                    : null;
+            if (ikq == null) {
+                ikq = createIkq(app, targetLat, targetLon, targetName, targetPlaceId);
+            }
             if (ikq != null && startOrUpdateGuidance(
                     app, Collections.singletonList(ikq), "PLACE_DETAILS", "INTENT_NAVIGATE_VOICE", null, null)) {
                 return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_OK, "NATIVE", null);
@@ -813,14 +1238,23 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         }
 
         // Safe Intent fallback when native guidance fetch fails or Maps not fully warmed up
-        if (app != null && GlMapBridgeService.isValidWgs84(lat, lon)) {
+        if (app != null) {
             try {
-                String uriStr = String.format(Locale.US, "google.navigation:q=%.6f,%.6f", lat, lon);
-                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
-                intent.setPackage(app.getPackageName());
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                app.startActivity(intent);
-                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_OK, "FALLBACK_INTENT", null);
+                String uriStr = null;
+                if (GlMapBridgeService.isValidWgs84(targetLat, targetLon)) {
+                    uriStr = String.format(Locale.US, "google.navigation:q=%.6f,%.6f", targetLat, targetLon);
+                } else if ("HOME".equals(aliasUpper)) {
+                    uriStr = "google.navigation:place=home";
+                } else if ("WORK".equals(aliasUpper)) {
+                    uriStr = "google.navigation:place=work";
+                }
+                if (uriStr != null) {
+                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
+                    intent.setPackage(app.getPackageName());
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    app.startActivity(intent);
+                    return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_OK, "FALLBACK_INTENT", null);
+                }
             } catch (Throwable ignored) {
             }
         }
@@ -837,6 +1271,64 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             String placeId,
             String position
     ) {
+        return addStop(app, commandId, lat, lon, name, placeId, "", position);
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome addStop(
+            Application app,
+            long commandId,
+            double lat,
+            double lon,
+            String name,
+            String placeId,
+            String alias,
+            String position
+    ) {
+        double targetLat = lat;
+        double targetLon = lon;
+        String targetName = name;
+        String targetPlaceId = placeId;
+        String aliasUpper = alias != null ? alias.trim().toUpperCase(Locale.US) : "";
+        Object resolvedPxj = null;
+
+        if (!GlMapBridgeService.isValidWgs84(targetLat, targetLon)
+                && (targetPlaceId == null || targetPlaceId.isEmpty())
+                && !aliasUpper.isEmpty()) {
+            BridgeStateStore.SavedPlacesSnapshot savedSnap = readSavedPlacesSnapshot(app, System.currentTimeMillis());
+            if (savedSnap == null || !savedSnap.available) {
+                return new CommandRouter.CommandOutcome(
+                        commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED,
+                        savedSnap != null && !savedSnap.reasonCode.isEmpty()
+                                ? savedSnap.reasonCode
+                                : "PERSONAL_PLACES_UNAVAILABLE",
+                        null);
+            }
+            if (!savedSnap.signedIn) {
+                return new CommandRouter.CommandOutcome(
+                        commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED,
+                        "NOT_SIGNED_IN", null);
+            }
+            BridgeStateStore.SavedPlaceItem matched = findSavedPlaceItem(savedSnap, aliasUpper, targetName);
+            if (matched == null) {
+                String notFoundCode = "HOME".equals(aliasUpper)
+                        ? "HOME_NOT_SET"
+                        : ("WORK".equals(aliasUpper) ? "WORK_NOT_SET" : "SAVED_PLACE_NOT_FOUND");
+                return new CommandRouter.CommandOutcome(
+                        commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED,
+                        notFoundCode, null);
+            }
+            targetLat = matched.lat;
+            targetLon = matched.lon;
+            if (targetName == null || targetName.isEmpty()) {
+                targetName = matched.name;
+            }
+            targetPlaceId = matched.placeId;
+            if ("HOME".equals(aliasUpper) || "WORK".equals(aliasUpper)) {
+                resolvedPxj = findPxjForAlias(app, aliasUpper);
+            }
+        }
+
         try {
             Object jdb = getLiveCarNavUiState(app);
             if (!hasActiveGuidance(jdb)) {
@@ -846,7 +1338,12 @@ final class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             if (!(rawDests instanceof List<?>) || ((List<?>) rawDests).isEmpty()) {
                 return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NO_CURRENT_DESTS", null);
             }
-            Object newStopIkq = createIkq(app, lat, lon, name, placeId);
+            Object newStopIkq = resolvedPxj != null
+                    ? createIkqFromPxj(app, resolvedPxj, targetName)
+                    : null;
+            if (newStopIkq == null) {
+                newStopIkq = createIkq(app, targetLat, targetLon, targetName, targetPlaceId);
+            }
             if (newStopIkq == null) {
                 return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED, "IKQ_BUILD_FAILED", null);
             }

@@ -20,7 +20,7 @@ import java.util.Properties;
  */
 final class BridgeSymbols {
     static final String ASSET_NAME = "gl_bridge_symbols.properties";
-    static final int BRIDGE_SCHEMA_REVISION = 2;
+    static final int BRIDGE_SCHEMA_REVISION = 3;
 
     private static final Object LOCK = new Object();
     private static volatile boolean loaded;
@@ -124,6 +124,7 @@ final class BridgeSymbols {
         m.put("fkt.wmr", "uA");
         m.put("fkt.hzn", "Av");
         m.put("fkt.nza", "ik");
+        m.put("fkt.pvn", "kY");
 
         // CarNavUiState (jdb) fields
         m.put("jdb.destinations", "b");
