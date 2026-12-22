@@ -433,13 +433,7 @@ public final class GlMapBridgeService extends Service {
                         effectiveRouteId, 0L, "ENDED",
                         "", 0.0, 0.0, EMPTY_STRINGS, EMPTY_DOUBLES, EMPTY_DOUBLES
                 );
-            } else if ("ActiveGuidance".equals(navStateName)
-                    || "ApproachingDestination".equals(navStateName)
-                    || "PassedDestination".equals(navStateName)
-                    || "TooFarAwayFromDestination".equals(navStateName)) {
-                if (destinations == null || destinations.isEmpty()) {
-                    return null;
-                }
+            } else if (destinations != null && !destinations.isEmpty()) {
                 PlacePoint finalDest = destinations.get(destinations.size() - 1);
                 if (finalDest == null || !isValidWgs84(finalDest.lat, finalDest.lon)) {
                     return null;

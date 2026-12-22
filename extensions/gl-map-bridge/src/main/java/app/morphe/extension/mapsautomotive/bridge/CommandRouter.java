@@ -103,6 +103,12 @@ final class CommandRouter {
         default CommandOutcome addStop(Application app, long commandId, double lat, double lon, String name, String placeId, String alias, String position) {
             return addStop(app, commandId, lat, lon, name, placeId, position);
         }
+        default CommandOutcome addStop(Application app, long commandId, double lat, double lon, String name, String placeId, String alias, String position, int insertIndex) {
+            return addStop(app, commandId, lat, lon, name, placeId, alias, position);
+        }
+        default boolean hasLiveActiveRoute(Application app) {
+            return false;
+        }
         CommandOutcome removeStop(Application app, long commandId, int waypointIndex);
         CommandOutcome cancelNavigation(Application app, long commandId);
         CommandOutcome openNativeSearch(
@@ -253,7 +259,7 @@ final class CommandRouter {
             return unsupported(commandId, CMD_ADD_STOP, BridgeCapabilityRegistry.CAP_ADD_WAYPOINT);
         }
         BridgeStateStore.NavSnapshot nav = stateStore.getLatestNav();
-        if (nav == null || !nav.isActive()) {
+        if ((nav == null || !nav.isActive()) && !backend.hasLiveActiveRoute(app)) {
             return new CommandOutcome(commandId, CMD_ADD_STOP, STATUS_NO_ACTIVE_ROUTE, "NOT_NAVIGATING", null);
         }
         double lat = args.getDouble("lat", Double.NaN);
@@ -261,14 +267,24 @@ final class CommandRouter {
         String name = args.getString("name", "").trim();
         String placeId = args.getString("placeId", "").trim();
         String alias = args.getString("alias", "").trim().toUpperCase(Locale.US);
-        String position = args.getString("position", "NEXT").trim().toUpperCase(Locale.US);
+        String rawPosition = args.getString("position", "NEXT");
+        String position = rawPosition != null && !rawPosition.trim().isEmpty()
+                ? rawPosition.trim().toUpperCase(Locale.US)
+                : "NEXT";
+        boolean hasInsertIndex = args.containsKey("insertIndex");
+        int insertIndex = hasInsertIndex ? args.getInt("insertIndex", -1) : -1;
+        if (("AT_INDEX".equals(position) && (!hasInsertIndex || insertIndex < 0))
+                || (hasInsertIndex && insertIndex < 0)) {
+            return new CommandOutcome(commandId, CMD_ADD_STOP, STATUS_INVALID_ARGS, "INVALID_INSERT_INDEX", null);
+        }
         boolean hasAliasTarget = isValidAliasTarget(alias, name);
         if (!GlMapBridgeService.isValidWgs84(lat, lon) && placeId.isEmpty() && !hasAliasTarget) {
             return new CommandOutcome(commandId, CMD_ADD_STOP, STATUS_INVALID_ARGS, "INVALID_STOP_COORDS", null);
         }
 
+        final int resolvedInsertIndex = insertIndex;
         runAsync(commandId, CMD_ADD_STOP, BridgeCapabilityRegistry.CAP_ADD_WAYPOINT, sink, () ->
-                backend.addStop(app, commandId, lat, lon, name, placeId, alias, position));
+                backend.addStop(app, commandId, lat, lon, name, placeId, alias, position, resolvedInsertIndex));
         return new CommandOutcome(commandId, CMD_ADD_STOP, STATUS_ACCEPTED_ASYNC, "", null);
     }
 

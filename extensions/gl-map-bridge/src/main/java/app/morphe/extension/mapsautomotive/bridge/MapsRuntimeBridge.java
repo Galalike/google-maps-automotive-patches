@@ -160,12 +160,12 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             String rawState = navStateObj.toString();
             boolean isRerouting = resolveField(jdbClass, BridgeSymbols.get("jdb.isRerouting", "l")).getBoolean(jdb);
 
-            String status = mapNavStatus(rawState, isRerouting);
             Object routeDesc = resolveField(jdbClass, BridgeSymbols.get("jdb.routeDesc", "e")).get(jdb);
             String routeId = extractRouteId(routeDesc);
 
             Object rawDests = resolveField(jdbClass, BridgeSymbols.get("jdb.destinations", "b")).get(jdb);
             List<WaypointDetail> places = extractWaypointDetails(rawDests);
+            String status = mapNavStatus(rawState, isRerouting, !places.isEmpty());
 
             String destName = "";
             String destAlias = "";
@@ -1281,6 +1281,59 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_NAVIGATE, CommandRouter.STATUS_EXECUTION_FAILED, "NAVIGATE_FAILED", null);
     }
 
+    static final class StopInsertionPlan {
+        final String canonicalPosition;
+        final int insertIndex;
+        final List<Object> updatedDests;
+
+        StopInsertionPlan(String canonicalPosition, int insertIndex, List<Object> updatedDests) {
+            this.canonicalPosition = canonicalPosition;
+            this.insertIndex = insertIndex;
+            this.updatedDests = updatedDests;
+        }
+    }
+
+    static StopInsertionPlan buildStopInsertionPlan(
+            List<?> currentDests,
+            Object newStop,
+            String position,
+            int requestedInsertIndex
+    ) {
+        int size = currentDests != null ? currentDests.size() : 0;
+        String pos = position != null ? position.trim().toUpperCase(Locale.US) : "";
+        final String canonicalPosition;
+        final int idx;
+        if (requestedInsertIndex >= 0) {
+            idx = Math.max(0, Math.min(requestedInsertIndex, size));
+            canonicalPosition = "AT_INDEX";
+        } else if ("AFTER_FINAL".equals(pos) || "FINAL".equals(pos) || "APPEND_FINAL".equals(pos)) {
+            idx = size;
+            canonicalPosition = "AFTER_FINAL";
+        } else if ("END".equals(pos) || "BEFORE_FINAL".equals(pos)) {
+            idx = Math.max(0, size - 1);
+            canonicalPosition = "END";
+        } else {
+            idx = 0;
+            canonicalPosition = "NEXT";
+        }
+        List<Object> updatedDests = new ArrayList<>(size + 1);
+        if (currentDests != null) {
+            updatedDests.addAll(currentDests);
+        }
+        updatedDests.add(idx, newStop);
+        return new StopInsertionPlan(canonicalPosition, idx, updatedDests);
+    }
+
+    @Override
+    public boolean hasLiveActiveRoute(Application app) {
+        try {
+            Object jdb = getLiveCarNavUiState(app);
+            return diagnoseRouteForEdit(app, jdb) == null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @Override
     public CommandRouter.CommandOutcome addStop(
             Application app,
@@ -1291,7 +1344,7 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             String placeId,
             String position
     ) {
-        return addStop(app, commandId, lat, lon, name, placeId, "", position);
+        return addStop(app, commandId, lat, lon, name, placeId, "", position, -1);
     }
 
     @Override
@@ -1304,6 +1357,21 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
             String placeId,
             String alias,
             String position
+    ) {
+        return addStop(app, commandId, lat, lon, name, placeId, alias, position, -1);
+    }
+
+    @Override
+    public CommandRouter.CommandOutcome addStop(
+            Application app,
+            long commandId,
+            double lat,
+            double lon,
+            String name,
+            String placeId,
+            String alias,
+            String position,
+            int insertIndex
     ) {
         double targetLat = lat;
         double targetLon = lon;
@@ -1351,11 +1419,19 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
 
         try {
             Object jdb = getLiveCarNavUiState(app);
-            if (!hasActiveGuidance(jdb)) {
-                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NO_JDB", null);
+            if (jdb == null) {
+                jdb = lastCarNavUiState;
+            }
+            String routeDiag = diagnoseRouteForEdit(app, jdb);
+            if (routeDiag != null) {
+                logDiag("addStop rejected NO_ACTIVE_ROUTE reason=" + routeDiag
+                        + " hasLastJdb=" + (lastCarNavUiState != null));
+                return new CommandRouter.CommandOutcome(
+                        commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, routeDiag, null);
             }
             Object rawDests = resolveField(jdb.getClass(), BridgeSymbols.get("jdb.destinations", "b")).get(jdb);
             if (!(rawDests instanceof List<?>) || ((List<?>) rawDests).isEmpty()) {
+                logDiag("addStop rejected NO_ACTIVE_ROUTE reason=NO_CURRENT_DESTS");
                 return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NO_CURRENT_DESTS", null);
             }
             Object newStopIkq = resolvedPxj != null
@@ -1368,27 +1444,22 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                 return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED, "IKQ_BUILD_FAILED", null);
             }
             List<Object> currentDests = new ArrayList<>((List<?>) rawDests);
-            List<Object> updatedDests = new ArrayList<>(currentDests.size() + 1);
-            if ("END".equals(position) && currentDests.size() >= 1) {
-                // Insert right before final destination so final destination stays intact
-                for (int i = 0; i < currentDests.size() - 1; i++) {
-                    updatedDests.add(currentDests.get(i));
-                }
-                updatedDests.add(newStopIkq);
-                updatedDests.add(currentDests.get(currentDests.size() - 1));
-            } else {
-                // Insert as immediate next stop while keeping existing waypoints and final destination
-                updatedDests.add(newStopIkq);
-                updatedDests.addAll(currentDests);
-            }
+            StopInsertionPlan plan = buildStopInsertionPlan(currentDests, newStopIkq, position, insertIndex);
 
             Object routeDesc = resolveField(jdb.getClass(), BridgeSymbols.get("jdb.routeDesc", "e")).get(jdb);
             String routeId = extractRouteId(routeDesc);
             if (routeId.isEmpty()) {
-                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_NO_ACTIVE_ROUTE, "NO_ROUTE_ID", null);
+                logDiag("addStop proceeding with empty routeId (currentDests=" + currentDests.size()
+                        + ", insertIndex=" + plan.insertIndex + ")");
             }
-            if (startOrUpdateGuidance(app, updatedDests, "PLACE_DETAILS", "STOPS_MANAGEMENT_ADD_STOP", routeId, currentDests)) {
-                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_OK, "NATIVE", null);
+            if (startOrUpdateGuidance(app, plan.updatedDests, "PLACE_DETAILS", "STOPS_MANAGEMENT_ADD_STOP", routeId, currentDests)) {
+                Bundle result = BridgeStateStore.safeNewBundle();
+                if (result != null) {
+                    result.putString("position", plan.canonicalPosition);
+                    result.putInt("insertIndex", plan.insertIndex);
+                    result.putInt("totalStops", plan.updatedDests.size());
+                }
+                return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_OK, "NATIVE", result);
             }
             return new CommandRouter.CommandOutcome(commandId, CommandRouter.CMD_ADD_STOP, CommandRouter.STATUS_EXECUTION_FAILED, "ADD_STOP_FAILED", null);
         } catch (Throwable t) {
@@ -1955,12 +2026,9 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         final Object finalHzs = hzs;
 
         Object started = runOnMainThread(() -> {
-            if (expectedRouteId != null) {
+            if ((expectedRouteId != null && !expectedRouteId.isEmpty()) || expectedDestinations != null) {
                 Object live = getLiveCarNavUiState(app);
-                if (!hasActiveGuidance(live)) return null;
-                Object route = resolveField(live.getClass(), BridgeSymbols.get("jdb.routeDesc", "e")).get(live);
-                Object destinations = resolveField(live.getClass(), BridgeSymbols.get("jdb.destinations", "b")).get(live);
-                if (!expectedRouteId.equals(extractRouteId(route)) || !expectedDestinations.equals(destinations)) {
+                if (!matchesExpectedRouteForUpdate(live, expectedRouteId, expectedDestinations)) {
                     return null;
                 }
             }
@@ -1969,11 +2037,97 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         return awaitNativeResult(started);
     }
 
-    private static boolean hasActiveGuidance(Object jdb) throws ReflectiveOperationException {
-        if (jdb == null) return false;
-        Object state = resolveField(jdb.getClass(), BridgeSymbols.get("jdb.navState", "c")).get(jdb);
-        String status = mapNavStatus(String.valueOf(state), false);
-        return "ACTIVE".equals(status) || "APPROACHING".equals(status);
+    static boolean matchesExpectedRouteForUpdate(
+            Object liveJdb,
+            String expectedRouteId,
+            List<?> expectedDestinations
+    ) throws ReflectiveOperationException {
+        boolean checkRouteId = expectedRouteId != null && !expectedRouteId.isEmpty();
+        boolean checkDests = expectedDestinations != null;
+        if (!checkRouteId && !checkDests) return true;
+        Object effective = liveJdb != null ? liveJdb : lastCarNavUiState;
+        if (!hasActiveGuidance(effective)) return false;
+        if (checkRouteId) {
+            Object route = resolveField(effective.getClass(), BridgeSymbols.get("jdb.routeDesc", "e")).get(effective);
+            String liveRouteId = extractRouteId(route);
+            if (!liveRouteId.isEmpty() && !expectedRouteId.equals(liveRouteId)) {
+                return false;
+            }
+        }
+        if (checkDests) {
+            Object destinations = resolveField(effective.getClass(), BridgeSymbols.get("jdb.destinations", "b")).get(effective);
+            if (!expectedDestinations.equals(destinations)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String diagnoseRouteForEdit(Application app, Object jdb) throws ReflectiveOperationException {
+        Object effective = jdb != null ? jdb : lastCarNavUiState;
+        if (effective == null) {
+            return "NO_JDB";
+        }
+        Class<?> cls = effective.getClass();
+        Object stateObj = resolveField(cls, BridgeSymbols.get("jdb.navState", "c")).get(effective);
+        String rawState = stateObj != null ? stateObj.toString() : "";
+        if ("FreeNav".equals(rawState)) {
+            return "FREE_NAV";
+        }
+        if ("ReachedDestination".equals(rawState)) {
+            return "REACHED_DESTINATION";
+        }
+        Object rawDests = resolveField(cls, BridgeSymbols.get("jdb.destinations", "b")).get(effective);
+        boolean hasDests = (rawDests instanceof List<?>) && !((List<?>) rawDests).isEmpty();
+        if (!hasDests) {
+            return "NO_CURRENT_DESTS";
+        }
+        String status = mapNavStatus(rawState, false, true);
+        if ("ACTIVE".equals(status) || "APPROACHING".equals(status) || "REROUTING".equals(status)) {
+            return null;
+        }
+        Boolean jezActive = isJezGuidanceActive(app);
+        if (Boolean.TRUE.equals(jezActive)) {
+            logDiag("diagnoseRouteForEdit: accepting route via jez.o()=true rawState=" + rawState);
+            return null;
+        }
+        return "NOT_ACTIVE:" + rawState;
+    }
+
+    static boolean hasActiveGuidance(Object jdb) throws ReflectiveOperationException {
+        Object effective = jdb != null ? jdb : lastCarNavUiState;
+        if (effective == null) return false;
+        Class<?> cls = effective.getClass();
+        Object state = resolveField(cls, BridgeSymbols.get("jdb.navState", "c")).get(effective);
+        String rawState = state != null ? state.toString() : "";
+        if ("FreeNav".equals(rawState) || "ReachedDestination".equals(rawState)) {
+            return false;
+        }
+        boolean hasDests = false;
+        try {
+            Object rawDests = resolveField(cls, BridgeSymbols.get("jdb.destinations", "b")).get(effective);
+            hasDests = (rawDests instanceof List<?>) && !((List<?>) rawDests).isEmpty();
+        } catch (Throwable ignored) {
+        }
+        String status = mapNavStatus(rawState, false, hasDests);
+        return "ACTIVE".equals(status) || "APPROACHING".equals(status) || "REROUTING".equals(status);
+    }
+
+    private static Boolean isJezGuidanceActive(Application app) {
+        if (app == null) return null;
+        try {
+            Object fkt = getFkt(app);
+            if (fkt == null) return null;
+            Object jez = getSingleton(app, fkt, BridgeSymbols.get("fkt.jez", "wv"));
+            if (jez == null) return null;
+            Method isActive = resolveMethod(jez.getClass(), BridgeSymbols.get("jez.isGuiding", "o"));
+            Object res = isActive.invoke(jez);
+            if (res instanceof Boolean) {
+                return (Boolean) res;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static boolean awaitNativeResult(Object result) throws Exception {
@@ -2605,13 +2759,23 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         return asTrimmedString(resolveOptionalFieldValue(nbm, "o"));
     }
 
-    private static String mapNavStatus(String rawState, boolean isRerouting) {
+    static String mapNavStatus(String rawState, boolean isRerouting) {
+        return mapNavStatus(rawState, isRerouting, false);
+    }
+
+    static String mapNavStatus(String rawState, boolean isRerouting, boolean hasDestinations) {
         if ("FreeNav".equals(rawState)) return "IDLE";
         if ("ReachedDestination".equals(rawState)) return "ENDED";
         if ("ApproachingDestination".equals(rawState)) return isRerouting ? "REROUTING" : "APPROACHING";
         if ("ActiveGuidance".equals(rawState)
                 || "PassedDestination".equals(rawState)
                 || "TooFarAwayFromDestination".equals(rawState)) {
+            return isRerouting ? "REROUTING" : "ACTIVE";
+        }
+        if (hasDestinations && rawState != null && !rawState.trim().isEmpty()) {
+            return isRerouting ? "REROUTING" : "ACTIVE";
+        }
+        if (hasDestinations && (rawState == null || rawState.trim().isEmpty())) {
             return isRerouting ? "REROUTING" : "ACTIVE";
         }
         return "IDLE";
