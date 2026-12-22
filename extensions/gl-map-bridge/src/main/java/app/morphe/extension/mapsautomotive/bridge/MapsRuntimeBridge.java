@@ -486,41 +486,8 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                 }
             }
 
-            // 3. BYD RangeLearner empirical projection (when present in patched APK)
-            if (app != null && navSnap != null && navSnap.isActive() && navSnap.remainingDistanceM >= 0) {
-                try {
-                    Class<?> learnerClass = app.getClassLoader().loadClass(
-                            "app.morphe.extension.mapsautomotive.patches.BydRangeLearner");
-                    Method isReadyM = learnerClass.getDeclaredMethod("isReady");
-                    isReadyM.setAccessible(true);
-                    rangeLearnerReady = Boolean.TRUE.equals(isReadyM.invoke(null));
-
-                    double remainingKm = navSnap.remainingDistanceM / 1000.0;
-                    Method projM = learnerClass.getDeclaredMethod("computeProjection", double.class);
-                    projM.setAccessible(true);
-                    Object proj = projM.invoke(null, remainingKm);
-                    if (proj != null) {
-                        double pCurSoc = readDoubleField(proj, "currentSocPct", Double.NaN);
-                        double pArrSoc = readDoubleField(proj, "arrivalSocPct", Double.NaN);
-                        double pArrRange = readDoubleField(proj, "arrivalRangeKm", Double.NaN);
-                        if (!Double.isNaN(pCurSoc) && pCurSoc >= 0.0) {
-                            currentSocPct = (float) pCurSoc;
-                        }
-                        if (!Double.isNaN(pArrRange) && pArrRange >= 0.0) {
-                            arrivalRangeKm = (float) pArrRange;
-                        }
-                        if (rangeLearnerReady && !Double.isNaN(pArrSoc)) {
-                            arrivalSocPct = (float) Math.max(0.0, Math.min(100.0, pArrSoc));
-                            socSource = "BYD_RANGE_LEARNER";
-                        } else if (arrivalSocPct < 0f && !Double.isNaN(pArrSoc)) {
-                            arrivalSocPct = (float) Math.max(0.0, Math.min(100.0, pArrSoc));
-                            socSource = "BYD_RANGE_LEARNER";
-                        }
-                    }
-                } catch (Throwable ignored) {
-                    // Optional extension class not present in non-BYD builds.
-                }
-            }
+            // 3. Single Source of Truth (v0.2.4): arrivalSocPct comes directly from Maps' qus.f
+            // (shaped by BydDisplayCurve + arrival_band). Keep rangeLearnerReady=false for wire compatibility.
 
             boolean available = (currentSocPct >= 0f || arrivalSocPct >= 0f || !chargerNames.isEmpty());
             boolean lowBatteryWarning = (arrivalSocPct >= 0f && arrivalSocPct < 15f);
