@@ -52,6 +52,8 @@ import java.util.List;
 final class TripProgressBar extends View {
     private static final String TAG = "MorpheTripBar";
     private static final long STALE_MS = 20_000, LOG_MS = 60_000;
+    /** Minimum interval between normal progress bar updates (reduces GC/UI churn on long routes). */
+    private static final long UPDATE_MIN_MS = 5_000;
     /** After the end of guidance, updates this long still belong to the ended trip and don't bring the bar back. */
     private static final long END_MS = 5_000;
     /**
@@ -88,9 +90,11 @@ final class TripProgressBar extends View {
     /** The card had no room: the bar is at the edge instead, also while the card is covered. */
     private static volatile boolean fellBack;
     private static volatile boolean drawFailedLogged;
-    /** The last point arrays read and their points (update only): read again when Maps gives a table a new array. */
+    /** The last point arrays read and their cached primitive arrays (update only): rebuilt only when Maps replaces a table array. */
     private static Object liveArray, normalArray;
     private static List<double[]> livePoints, normalPoints;
+    private static int[] cachedLiveM, cachedNormalM;
+    private static double[] cachedLiveS, cachedNormalS;
     // Reflection on the tables' classes, resolved once per class (update and tablePoints).
     private static Class<?> tableType, pointType, durationType;
     private static List<Field> arrayFields = new ArrayList<>();
@@ -200,38 +204,57 @@ final class TripProgressBar extends View {
     /** From TrafficDelay.onGuidance (the thread that builds guidance states). */
     static synchronized void update(Object live0, Object normal0, int[][] slow, double meters, double share) {
         try {
+            long nowMs = SystemClock.elapsedRealtime();
             if (endedAt != 0) {
-                if (SystemClock.elapsedRealtime() - endedAt < END_MS) return;
+                if (nowMs - endedAt < END_MS) return;
                 endedAt = 0;
             }
-            Snapshot s = new Snapshot();
             Object liveNow = pointArray(live0), normalNow = pointArray(normal0);
-            if (liveNow != liveArray || livePoints == null || livePoints.size() < 2) {
+            boolean liveChanged = liveNow != liveArray || cachedLiveM == null || cachedLiveM.length < 2;
+            boolean normalChanged = normalNow != normalArray || cachedNormalM == null || cachedNormalM.length < 2;
+            boolean newTripOrReroute = lastMeters < 0 || nowMs - latestAt >= STALE_MS || meters < lastMeters - REROUTE_DROP_M;
+            if (!liveChanged && !normalChanged && !newTripOrReroute && latestAt != 0 && nowMs - latestAt < UPDATE_MIN_MS) {
+                return;
+            }
+            if (liveChanged) {
                 livePoints = points(liveNow);
                 liveArray = liveNow;
+                if (livePoints.size() >= 2) {
+                    cachedLiveM = new int[livePoints.size()];
+                    cachedLiveS = new double[livePoints.size()];
+                    for (int i = 0; i < livePoints.size(); i++) {
+                        cachedLiveM[i] = (int) livePoints.get(i)[0];
+                        cachedLiveS[i] = livePoints.get(i)[1];
+                    }
+                } else {
+                    cachedLiveM = null;
+                    cachedLiveS = null;
+                }
             }
-            if (normalNow != normalArray || normalPoints == null || normalPoints.size() < 2) {
+            if (normalChanged) {
                 normalPoints = points(normalNow);
                 normalArray = normalNow;
+                if (normalPoints.size() >= 2) {
+                    cachedNormalM = new int[normalPoints.size()];
+                    cachedNormalS = new double[normalPoints.size()];
+                    for (int i = 0; i < normalPoints.size(); i++) {
+                        cachedNormalM[i] = (int) normalPoints.get(i)[0];
+                        cachedNormalS[i] = normalPoints.get(i)[1];
+                    }
+                } else {
+                    cachedNormalM = null;
+                    cachedNormalS = null;
+                }
             }
-            List<double[]> live = livePoints, normal = normalPoints;
-            if (live.size() < 2 || normal.size() < 2) return;
-            s.liveM = new int[live.size()];
-            s.liveS = new double[live.size()];
-            for (int i = 0; i < live.size(); i++) {
-                s.liveM[i] = (int) live.get(i)[0];
-                s.liveS[i] = live.get(i)[1];
-            }
-            s.normalM = new int[normal.size()];
-            s.normalS = new double[normal.size()];
-            for (int i = 0; i < normal.size(); i++) {
-                s.normalM[i] = (int) normal.get(i)[0];
-                s.normalS[i] = normal.get(i)[1];
-            }
+            if (cachedLiveM == null || cachedNormalM == null) return;
+            Snapshot s = new Snapshot();
+            s.liveM = cachedLiveM;
+            s.liveS = cachedLiveS;
+            s.normalM = cachedNormalM;
+            s.normalS = cachedNormalS;
             s.meters = meters;
             s.share = share;
             s.total = Math.max(s.liveM[s.liveM.length - 1], s.normalM[s.normalM.length - 1]);
-            long nowMs = SystemClock.elapsedRealtime();
             if (lastMeters < 0 || nowMs - latestAt >= STALE_MS) {
                 if (offset > 0) ReportLog.i(TAG, "new trip: driven before " + Math.round(offset) + " m cleared");
                 offset = 0;
@@ -245,7 +268,7 @@ final class TripProgressBar extends View {
             s.slow = slow;
             if (s.total <= 0) return;
             latest = s;
-            latestAt = SystemClock.elapsedRealtime();
+            latestAt = nowMs;
             main.post(TripProgressBar::show);
         } catch (Throwable t) {
             ReportLog.w(TAG, "update failed: " + t);

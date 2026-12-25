@@ -42,10 +42,9 @@ public final class PipelinePriority {
         switch (thread) {
             case "Location":
             case "Sensors":
-                return Process.THREAD_PRIORITY_DISPLAY; // -4
             case "NavInternal":
             case "NavState":
-                return Process.THREAD_PRIORITY_DEFAULT; // 0
+                return Process.THREAD_PRIORITY_DEFAULT; // 0 (avoid preempting RenderThread/Launcher)
             default:
                 return null;
         }

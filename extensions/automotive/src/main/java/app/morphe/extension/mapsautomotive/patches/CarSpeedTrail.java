@@ -13,7 +13,7 @@ public final class CarSpeedTrail {
     /** 64 samples at 200 ms: 12.8 s. */
     private static final int SIZE = 64;
     /** A speed older than this is not "now" any more (WheelSpeed stopped, Maps' bus refused it). */
-    static final long FRESH_MS = 1_000L;
+    static final long FRESH_MS = 2_500L;
 
     private static final long[] atMs = new long[SIZE];
     private static final float[] speeds = new float[SIZE];

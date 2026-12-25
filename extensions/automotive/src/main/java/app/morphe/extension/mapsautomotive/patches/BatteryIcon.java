@@ -154,7 +154,7 @@ public final class BatteryIcon {
         boolean saved = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().putBoolean(KEY_MAP, value).commit();
         ReportLog.i(TAG, "speed and battery on the map switched " + (value ? "on" : "off") + " (saved " + saved + ")");
         MapChip.switched(value);
-        ReportBuilder.saveSnapshot(context.getApplicationContext(), true);
+        ReportBuilder.saveSnapshot(context.getApplicationContext(), false);
     }
 
     /** Whether the speed and battery on the map go to the top corner (the dialog's choice), else the bottom one. */
@@ -177,7 +177,7 @@ public final class BatteryIcon {
         mapPlace = value;
         boolean saved = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().putString(KEY_MAP_PLACE, value).commit();
         ReportLog.i(TAG, "speed and battery on the map moved to the " + value + " (saved " + saved + ")");
-        ReportBuilder.saveSnapshot(context.getApplicationContext(), true);
+        ReportBuilder.saveSnapshot(context.getApplicationContext(), false);
     }
 
     /** Whether the owner set [key] in the dialog; false before that (the default is in use) or when unreadable. */
@@ -529,7 +529,7 @@ public final class BatteryIcon {
                 .edit().putString(KEY_STYLE, choice).commit();
         style = choice;
         ReportLog.i(TAG, "Battery icon set to " + choice + " (saved " + saved + ") while switched off, no restart");
-        ReportBuilder.saveSnapshot(activity.getApplicationContext(), true);
+        ReportBuilder.saveSnapshot(activity.getApplicationContext(), false);
         boolean thai = UiDensityPatch.isThai(activity);
         new M3.Builder(activity)
                 .setTitle(getSettingsTitle(activity))

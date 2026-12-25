@@ -539,6 +539,37 @@
       "options": []
     },
     {
+      "name": "Map frame rate",
+      "description": "Adds a Settings row to choose the map frame rate (15/20/30/60 FPS or Adaptive on touch) and 3D map render resolution scale (100%/85%/75%) without affecting UI responsiveness.",
+      "default": true,
+      "dependencies": [
+        "BytecodePatch"
+      ],
+      "compatiblePackages": [
+        {
+          "packageName": "com.google.android.apps.maps",
+          "name": "Google Maps Automotive",
+          "description": null,
+          "apkFileType": "APK_REQUIRED",
+          "appIconColor": "#4285F4",
+          "signatures": [
+            "1975b2f17177bc89a5dff31f9e64a6cae281a53dc1d1d59b1d147fe1c82afa00",
+            "d22cc500299fb22873a01a010de1c82fbe4d061119b94814dd301dab50cb7678"
+          ],
+          "targets": [
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": 29,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": []
+    },
+    {
       "name": "Navigation speech",
       "description": "Lets Maps use the head unit's text-to-speech voice for spoken directions when Google's online voice has none ready, so you hear street names instead of short canned prompts.",
       "default": true,

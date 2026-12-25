@@ -13,7 +13,7 @@ import android.os.SystemClock;
  */
 final class MainWatchdog {
     private static final String TAG = "MorpheWatchdog";
-    private static final long CHECK_MS = 500, STALL_MS = 5000;
+    private static final long CHECK_MS = 2500, STALL_MS = 5000;
     private static final int STACK_FRAMES = 30;
     private static volatile long lastAnswer;
     private static volatile boolean waiting;

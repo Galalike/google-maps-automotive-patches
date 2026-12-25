@@ -85,8 +85,10 @@ public final class MotionSensors {
             {"smi130-gyro-iner", "smi130-accel-iner", null}, {"3D gyroscope SMI230", "3D accelerometer SMI230", SEALION_7}};
     /** The pair this unit has, once decided; null before or without one. */
     private static volatile String carGyroName, carAccelName;
-    /** The period the car's dead reckoning reads that IMU at, in µs. */
-    static final int CAR_PERIOD_US = 20_000;
+    /** The period the car's dead reckoning reads that IMU at, in µs (relaxed to 20 Hz to reduce CPU overhead). */
+    static final int CAR_PERIOD_US = 50_000;
+    /** Drive summary aggregation is off by default to avoid per-event synchronization overhead. */
+    private static volatile boolean driveSummaryEnabled;
     /** BYD's dispatch leaves the values of a listener whose name contains this unturned. */
     private static final String UNTURNED_LISTENER = "com.android.server.policy.WindowOrientationListener";
     private static final long TURN_CHECK_MS = 3000;
@@ -182,10 +184,10 @@ public final class MotionSensors {
                     values[0] = x;
                     turned++;
                 }
-                if (values != null && values.length >= 3) Drive.accel(values);
+                if (driveSummaryEnabled && values != null && values.length >= 3) Drive.accel(values);
             } else if (isCarGyro(event.sensor)) {
                 gyroEvents++;
-                if (values != null && values.length >= 3) Drive.gyro(event.timestamp, values);
+                if (driveSummaryEnabled && values != null && values.length >= 3) Drive.gyro(event.timestamp, values);
             } else {
                 return;
             }

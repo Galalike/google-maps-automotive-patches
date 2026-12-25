@@ -389,7 +389,7 @@ public final class MapsAccount {
                     String result = switchTo(host, chosen);
                     ReportLog.i(TAG, "Settings: " + (chosen.isEmpty() ? "the first account" : "account " + which + " of " + accounts.size())
                             + " -> " + result);
-                    ReportBuilder.saveSnapshot(host.getApplicationContext(), true);
+                    ReportBuilder.saveSnapshot(host.getApplicationContext(), false);
                     TextView row = findText(container != null ? container : host.getWindow().getDecorView(), before);
                     if (row != null) row.setText(summary(thai, preferred(host)));
                     if (waits(result)) {
@@ -442,7 +442,7 @@ public final class MapsAccount {
         new Handler(Looper.getMainLooper()).post(() -> {
             String result = switchTo(context, account);
             ReportLog.i(TAG, "switch request (" + (account == null || account.trim().isEmpty() ? "clear" : "an account") + ") -> " + result);
-            ReportBuilder.saveSnapshot(context.getApplicationContext(), true);
+            ReportBuilder.saveSnapshot(context.getApplicationContext(), false);
             pending.setResultData(result);
             pending.finish();
         });

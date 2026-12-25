@@ -346,7 +346,7 @@ public final class DriverSide {
         boolean saved = activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
                 .edit().putString(KEY_SIDE, side).commit();
         ReportLog.i(TAG, "Driver side set to " + side + " (saved " + saved + ") while switched off, no restart");
-        ReportBuilder.saveSnapshot(activity.getApplicationContext(), true);
+        ReportBuilder.saveSnapshot(activity.getApplicationContext(), false);
         boolean thai = UiDensityPatch.isThai(activity);
         // Plain "Auto": what it detects is known only once the switch is on.
         String label = AUTO.equals(side) ? (thai ? "แบบอัตโนมัติ" : "Auto") : choiceLabel(activity, side);

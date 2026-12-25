@@ -38,19 +38,23 @@ import app.morphe.extension.shared.Utils;
 @SuppressWarnings("unused")
 public final class WheelSpeed {
     private static final String TAG = "MorpheWheelSpeed";
-    static final long PERIOD_MS = 200;
+    static final long PERIOD_MS = 500;
+    /** Relaxed polling interval when the car is stationary (0 km/h). */
+    static final long STATIONARY_PERIOD_MS = 1000;
+    /** Minimum interval between BYD gear Binder reads while continuously moving. */
+    static final long GEAR_PERIOD_MS = 1500;
     /** Failed reads in a row after which 0 is posted once. */
     static final int MISSES_FOR_ZERO = 3;
     /** After this many failed reads in a row (5 s) the reads come every {@link #SLOW_PERIOD_MS}. */
-    static final int MISSES_TO_SLOW = 25;
+    static final int MISSES_TO_SLOW = 10;
     static final long SLOW_PERIOD_MS = 2000;
     private static final int FAILED_POSTS_TO_STOP = 5;
     static final int SOURCE_NONE = 0, SOURCE_BYD_SDK = 1, SOURCE_TS = 2;
     /** The TS speed is checked against GPS every this many ticks (1 s), with a fix at most 1.5 s old. */
-    static final int GPS_CHECK_TICKS = 5;
+    static final int GPS_CHECK_TICKS = 2;
     static final long MAX_FIX_AGE_NANOS = 1_500_000_000L;
     /** A GPS fix is paired with the TS speed read nearest to its time, at most this far from it. */
-    static final long MAX_READ_GAP_NANOS = 300_000_000L;
+    static final long MAX_READ_GAP_NANOS = 600_000_000L;
     /** Under 20 km/h a fix counts only this accurate (m): a poor fix in a garage can read 10 to 30 km/h standing still. */
     static final float MAX_SLOW_FIX_ACCURACY_M = 20;
     /** The TS speed reads kept for that (3 s at 200 ms). */
@@ -77,6 +81,7 @@ public final class WheelSpeed {
     private static volatile TsCarSpeed ts;
     // The posting thread only.
     private static BydGear gear;
+    private static long lastGearReadMs;
     private static int missesInRow, postFailuresInRow, gpsTicks;
     private static long lastFixNanos;
     private static final long[] readNanos = new long[READS_KEPT];
@@ -214,7 +219,11 @@ public final class WheelSpeed {
             } catch (Throwable error) {
                 ReportLog.w(TAG, "wheel speed tick failed", error);
             }
-            if (loop == generation && !broken) handler.postDelayed(this, missesInRow >= MISSES_TO_SLOW ? SLOW_PERIOD_MS : PERIOD_MS);
+            if (loop == generation && !broken) {
+                long delay = missesInRow >= MISSES_TO_SLOW ? SLOW_PERIOD_MS
+                        : (lastPosted == 0f ? STATIONARY_PERIOD_MS : PERIOD_MS);
+                handler.postDelayed(this, delay);
+            }
         }
     }
 
@@ -244,7 +253,12 @@ public final class WheelSpeed {
         // Until the TS speed matches GPS nothing goes to Maps; its gear is read once a second, for the report only.
         boolean holding = fromTs && !gate.passed();
         if (!Double.isNaN(kmh) && kmh > 0 && (!holding || gpsTicks % GPS_CHECK_TICKS == 0)) {
-            gearValue = readGear(fromTs);
+            long nowMs = SystemClock.elapsedRealtime();
+            boolean startedMoving = Float.isNaN(lastPosted) || lastPosted == 0f;
+            if (startedMoving || gearValue == BydGear.UNKNOWN || nowMs - lastGearReadMs >= GEAR_PERIOD_MS) {
+                gearValue = readGear(fromTs);
+                lastGearReadMs = nowMs;
+            }
             if (gearValue == BydGear.UNKNOWN) {
                 unknownGears++;
                 kmh = Double.NaN;

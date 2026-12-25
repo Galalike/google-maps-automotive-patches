@@ -56,9 +56,10 @@ public final class SafeMode {
             BYD_NAVIGATION_VOLUME = "byd_navigation_volume", NAVIGATION_SPEECH = "navigation_speech", TTS_WARMUP = "tts_warmup",
             WINDOW_REFRESH = "window_refresh", SETTINGS_ROWS = "settings_rows", SMOOTH_ARROW = "smooth_arrow", TUNNEL_ARROW = "tunnel_arrow",
             TUNNEL_RHYTHM = "tunnel_rhythm", PIPELINE_PRIORITY = "pipeline_priority", LOCATION_KEEPER = "location_keeper",
-            MAPS_ACCOUNT = "maps_account", TRAFFIC_DELAY = "traffic_delay", DC_CHARGING = "dc_charging", ARRIVAL_BAND = "arrival_band";
+            MAPS_ACCOUNT = "maps_account", TRAFFIC_DELAY = "traffic_delay", DC_CHARGING = "dc_charging", ARRIVAL_BAND = "arrival_band",
+            MAP_FRAME_RATE = "map_frame_rate";
     /** Every switchable feature, in the report screen's order. */
-    static final String[] FEATURES = {UI_DENSITY, LANGUAGE, DRIVER_SIDE, COLOR_SCHEME, THAI_FONT, CLUSTER_SATELLITE, BUILDINGS_3D, SPEED_LIMITS, HOME_WORK,
+    static final String[] FEATURES = {UI_DENSITY, LANGUAGE, DRIVER_SIDE, COLOR_SCHEME, THAI_FONT, CLUSTER_SATELLITE, BUILDINGS_3D, MAP_FRAME_RATE, SPEED_LIMITS, HOME_WORK,
             SEARCH_CARD_COLLAPSED, TRAFFIC_DELAY, FLOATING_MAPS, BYD_BATTERY, DC_CHARGING, ARRIVAL_BAND, BATTERY_ICON, SEND_TO_CAR, MAPS_ACCOUNT, LOCATION_LOCKOUT_DELAY, GPS_INTERVAL, MOTION_SENSORS, WHEEL_SPEED,
             SMOOTH_ARROW, TUNNEL_ARROW, TUNNEL_RHYTHM, PIPELINE_PRIORITY, LOCATION_KEEPER, BYD_NAVIGATION_VOLUME, NAVIGATION_SPEECH,
             TTS_WARMUP, WINDOW_REFRESH, SETTINGS_ROWS};
@@ -91,7 +92,7 @@ public final class SafeMode {
 
         boolean switchOn(String feature) {
             Boolean on = switches.get(feature);
-            return on == null || on;
+            return on != null ? on : defaultOn(feature);
         }
 
         JSONObject toJson() throws JSONException {
@@ -108,7 +109,7 @@ public final class SafeMode {
             State state = new State();
             JSONObject switches = json.optJSONObject("switches");
             if (switches != null) {
-                for (String feature : FEATURES) if (switches.has(feature)) state.switches.put(feature, switches.optBoolean(feature, true));
+                for (String feature : FEATURES) if (switches.has(feature)) state.switches.put(feature, switches.optBoolean(feature, defaultOn(feature)));
             }
             state.automatic = json.optBoolean("automatic");
             state.since = json.optLong("since");
@@ -193,6 +194,7 @@ public final class SafeMode {
         List<String> names = new ArrayList<>();
         names.add("Google Maps Automotive for MicroG-RE");
         if (included(BUILDINGS_3D)) names.add("3D buildings");
+        if (included(MAP_FRAME_RATE)) names.add("Map frame rate");
         if (included(SPEED_LIMITS)) names.add("Speed limits");
         if (included(HOME_WORK)) names.add("Home and Work shortcuts");
         if (included(SEARCH_CARD_COLLAPSED)) names.add("Search card starts collapsed");
@@ -232,6 +234,11 @@ public final class SafeMode {
         return false;
     }
 
+    /** Default switch state when the user has not explicitly saved one. */
+    static boolean defaultOn(String feature) {
+        return !BUILDINGS_3D.equals(feature);
+    }
+
     /** Whether [feature] runs in this process. */
     static boolean on(Context context, String feature) {
         if (state == null && context != null) load(context);
@@ -244,10 +251,10 @@ public final class SafeMode {
         if ((DC_CHARGING.equals(feature) || ARRIVAL_BAND.equals(feature)) && !on(BYD_BATTERY)) return false;
         State current = state;
         if (current == null) {
-            if (!Utils.isContextSet()) return true;
+            if (!Utils.isContextSet()) return defaultOn(feature);
             load(Utils.getContext());
             current = state;
-            if (current == null) return true;
+            if (current == null) return defaultOn(feature);
         }
         return current.switchOn(feature) && !current.automatic;
     }
@@ -255,7 +262,7 @@ public final class SafeMode {
     /** The stored switch (what the user chose), regardless of safe mode. */
     static boolean switchOn(String feature) {
         State current = state;
-        return current == null || current.switchOn(feature);
+        return current == null ? defaultOn(feature) : current.switchOn(feature);
     }
 
     static boolean automatic() {
@@ -601,7 +608,7 @@ public final class SafeMode {
             if (!included(feature)) continue;
             switches.put(feature, switchOn(feature));
             // In the report screen's process nothing runs; what the main process runs follows the stored state.
-            features.put(feature, current != null ? current.switchOn(feature) && !current.automatic : true);
+            features.put(feature, current != null ? current.switchOn(feature) && !current.automatic : defaultOn(feature));
         }
         JSONArray recent = new JSONArray();
         List<Crash> crashes = readCrashes(context);

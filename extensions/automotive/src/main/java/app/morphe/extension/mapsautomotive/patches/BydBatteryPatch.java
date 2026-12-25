@@ -767,7 +767,7 @@ public final class BydBatteryPatch {
         BydDisplayCurve.set(current, capacityWh, high.count, high.kwhPerPercent * 1000);
         // The first reading at once: the start's first snapshot, taken before it, would hold the report for 60 s.
         // A new model too (a learning reset or a learned value), so the report shows its consumption.
-        ReportBuilder.saveSnapshot(context, resumed || model.revision != lastRevision);
+        ReportBuilder.saveSnapshot(context, false);
         // A new read also restarts the model's age that Maps sends with each request.
         notifyModelChanged();
         BydVehicleModel.Curve curve = fallbackCurve;
@@ -908,7 +908,7 @@ public final class BydBatteryPatch {
                 nextTemperatureAt = now + TEMPERATURE_EVERY_MS;
             }
             // The report screen reads the main process's snapshot, saved before these reads at the first battery reading.
-            if (first) ReportBuilder.saveSnapshot(context, true);
+            if (first) ReportBuilder.saveSnapshot(context, false);
         } catch (Throwable error) {
             if (!healthReadFailed) ReportLog.w(TAG, "battery health read failed: " + BydEnergyReader.describe(error));
             healthReadFailed = true;
@@ -1529,15 +1529,25 @@ public final class BydBatteryPatch {
         }
     }
 
-    // Worker thread only. BydSignalProbe's key=value list for this reading, "" without the probe; never throws.
+    // Worker thread only. BydSignalProbe's key=value list, throttled to once per 60 s to reduce BYD SDK Binder IPC.
+    private static final long SIGNAL_POLL_MS = 60_000L;
+    private static long lastSignalReadAt;
+    private static String lastSignalText = "";
+
     private static String readSignals() {
         BydSignalProbe probe = signals;
         if (probe == null) return "";
+        long now = SystemClock.elapsedRealtime();
+        if (lastSignalReadAt != 0 && now - lastSignalReadAt < SIGNAL_POLL_MS) {
+            return lastSignalText;
+        }
         try {
             String text = probe.read();
-            return text == null ? "" : text;
+            lastSignalReadAt = now;
+            lastSignalText = text == null ? "" : text;
+            return lastSignalText;
         } catch (Throwable error) {
-            return "";
+            return lastSignalText;
         }
     }
 
@@ -1849,7 +1859,7 @@ public final class BydBatteryPatch {
         }
         ReportLog.i(TAG, "BYD SDK refused " + DENIED_READS + " reads in a row (" + text
                 + "): not supported on this car, off by default from the next start");
-        ReportBuilder.saveSnapshot(context, true);
+        ReportBuilder.saveSnapshot(context, false);
     }
 
     // Worker thread only. The first BYD SDK reading in this process withdraws a refused-reads verdict.
@@ -3167,7 +3177,7 @@ public final class BydBatteryPatch {
             ReportLog.i(TAG, "load " + preset + " kg, mass " + massKg(file) + " kg from the next reading");
             update();
             // A report opened right after the choice reads the main process's snapshot.
-            ReportBuilder.saveSnapshot(host.getApplicationContext(), true);
+            ReportBuilder.saveSnapshot(host.getApplicationContext(), false);
         }
 
         // The main view, only while Maps does not get the adjusted model: its values are not ready, or building it failed.

@@ -26,6 +26,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import app.morphe.extension.shared.Utils;
 
@@ -38,14 +39,16 @@ import app.morphe.extension.shared.Utils;
 public final class ThaiFontPatch {
     static final String TAG = "MorpheThaiFont";
     private static final String FONT_DIR = "morphe_fonts/";
-    private static final long LAYOUT_DEBOUNCE_MS = 250L;
+    private static final long LAYOUT_DEBOUNCE_MS = 500L;
+    private static final int TAG_APPLIED_TYPEFACE = 0x7F0A5E11;
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final Set<View> watchedRoots =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
-    private static final Set<Typeface> preservedTypefaces =
-            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    private static final Set<Typeface> preservedTypefaces = ConcurrentHashMap.newKeySet();
 
     private static volatile boolean initialized;
+    private static volatile boolean systemFontMapPatched;
+    private static volatile boolean hasPreservedTypefaces;
     private static volatile Typeface origDefault;
     private static volatile Typeface origDefaultBold;
     private static volatile Typeface origSansSerif;
@@ -168,6 +171,7 @@ public final class ThaiFontPatch {
                     for (String name : families) map.put(name, tfRegular);
                     for (String name : mediumFamilies) map.put(name, tfMedium);
                     for (String name : boldFamilies) map.put(name, tfBold);
+                    systemFontMapPatched = true;
                     ReportLog.i(TAG, "updated sSystemFontMap (" + map.size() + " entries)");
                 } catch (UnsupportedOperationException ignored) {
                     ReportLog.i(TAG, "sSystemFontMap unmodifiable; using bytecode + view hooks");
@@ -247,6 +251,9 @@ public final class ThaiFontPatch {
             return;
         }
         applyToViewTree(root);
+        if (systemFontMapPatched) {
+            return;
+        }
         if (watchedRoots.add(root)) {
             final WeakReference<View> rootRef = new WeakReference<>(root);
             final Runnable debouncedApply = () -> {
@@ -269,11 +276,19 @@ public final class ThaiFontPatch {
         if (view instanceof TextView) {
             TextView tv = (TextView) view;
             Typeface cur = tv.getTypeface();
-            if (!isOurTypeface(cur) && !isExplicitOther(cur)) {
+            if (cur != null && (isOurTypeface(cur) || tv.getTag(TAG_APPLIED_TYPEFACE) == cur)) {
+                return;
+            }
+            if (!isExplicitOther(cur)) {
                 Typeface mapped = matchWeightAndSlant(cur);
                 if (mapped != null) {
                     tv.setTypeface(mapped);
+                    tv.setTag(TAG_APPLIED_TYPEFACE, mapped);
+                    return;
                 }
+            }
+            if (cur != null) {
+                tv.setTag(TAG_APPLIED_TYPEFACE, cur);
             }
         }
         if (view instanceof ViewGroup) {
@@ -308,6 +323,7 @@ public final class ThaiFontPatch {
         Typeface preserved = Typeface.create(familyName, style);
         if (preserved != null) {
             preservedTypefaces.add(preserved);
+            hasPreservedTypefaces = true;
         }
         return preserved;
     }
@@ -322,6 +338,7 @@ public final class ThaiFontPatch {
         Typeface preserved = Typeface.create(family, style);
         if (preserved != null) {
             preservedTypefaces.add(preserved);
+            hasPreservedTypefaces = true;
         }
         return preserved;
     }
@@ -336,6 +353,7 @@ public final class ThaiFontPatch {
         Typeface preserved = Typeface.create(family, weight, italic);
         if (preserved != null) {
             preservedTypefaces.add(preserved);
+            hasPreservedTypefaces = true;
         }
         return preserved;
     }
@@ -352,6 +370,7 @@ public final class ThaiFontPatch {
         Typeface preserved = Typeface.createFromAsset(mgr, path);
         if (preserved != null) {
             preservedTypefaces.add(preserved);
+            hasPreservedTypefaces = true;
         }
         return preserved;
     }
@@ -404,14 +423,14 @@ public final class ThaiFontPatch {
     }
 
     private static boolean isExplicitOther(Typeface tf) {
-        if (tf == null) {
+        if (tf == null || isOurTypeface(tf)) {
             return false;
         }
-        if (preservedTypefaces.contains(tf)) {
+        if ((origMonospace != null && tf == origMonospace)
+                || (origSerif != null && tf == origSerif)) {
             return true;
         }
-        return (origMonospace != null && tf == origMonospace)
-                || (origSerif != null && tf == origSerif);
+        return hasPreservedTypefaces && preservedTypefaces.contains(tf);
     }
 
     private static boolean isReplaceableInstance(Typeface tf) {

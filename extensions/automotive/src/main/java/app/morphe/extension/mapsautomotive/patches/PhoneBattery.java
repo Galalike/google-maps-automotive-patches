@@ -301,7 +301,7 @@ public final class PhoneBattery {
         }
         ReportLog.i(TAG, "Battery on the phone switched " + (on ? "on" : "off") + " (percentage and energy model)");
         // A report opened right after the change reads the main process's snapshot.
-        ReportBuilder.saveSnapshot(context.getApplicationContext(), true);
+        ReportBuilder.saveSnapshot(context.getApplicationContext(), false);
     }
 
     private static String ago(long at, boolean thai) {

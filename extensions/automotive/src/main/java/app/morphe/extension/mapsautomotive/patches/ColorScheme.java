@@ -491,7 +491,7 @@ public final class ColorScheme {
     /** The report screen reads the main process's snapshot: saved again when the colors or the lights change. */
     private static void saveSnapshot() {
         try {
-            if (Utils.isContextSet()) ReportBuilder.saveSnapshot(Utils.getContext(), true);
+            if (Utils.isContextSet()) ReportBuilder.saveSnapshot(Utils.getContext(), false);
         } catch (Throwable error) {
             ReportLog.w(TAG, "Color scheme snapshot not saved", error);
         }
@@ -856,7 +856,7 @@ public final class ColorScheme {
         boolean on = SafeMode.on(activity, SafeMode.COLOR_SCHEME);
         ReportLog.i(TAG, "Color scheme set to " + chosen + (window != null ? ", night " + span(window) : "")
                 + " (saved " + saved + ")" + (on ? "" : " while switched off"));
-        ReportBuilder.saveSnapshot(activity.getApplicationContext(), true);
+        ReportBuilder.saveSnapshot(activity.getApplicationContext(), false);
         // Maps keeps its Settings screen (no restart), so the row's subtitle is updated in place, and again after each
         // refresh of Maps' screens, which binds the row with the subtitle it was built with.
         TextView subtitle = updateSubtitle(activity, container, shown);

@@ -22,6 +22,7 @@ import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -51,6 +52,18 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     private static volatile WeakReference<Object> activeFrwRef = new WeakReference<>(null);
     private static volatile Object cachedFkt;
     private static volatile Object lastCarNavUiState;
+
+    private static final Object REFLECTION_MISSING = new Object();
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> FIELD_CACHE =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> NO_ARG_METHOD_CACHE =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> ARG_METHOD_CACHE =
+            new ConcurrentHashMap<>();
+
+    private volatile WeakReference<Object> lastPolylineUibRef = new WeakReference<>(null);
+    private volatile List<PolylineUtils.LatLon> lastPolylinePoints = Collections.emptyList();
+    private volatile String lastPolylineEncoded = "";
 
     private final BridgeCapabilityRegistry capabilities;
     private final BridgeStateStore stateStore;
@@ -147,6 +160,10 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     }
 
     BridgeStateStore.NavSnapshot readNavSnapshot(Application app, Object jdbOrNull, long nowMs) {
+        return readNavSnapshot(app, jdbOrNull, nowMs, true);
+    }
+
+    BridgeStateStore.NavSnapshot readNavSnapshot(Application app, Object jdbOrNull, long nowMs, boolean includePolyline) {
         Object jdb = jdbOrNull != null ? jdbOrNull : getLiveCarNavUiState(app);
         if (jdb == null) {
             return null;
@@ -257,10 +274,21 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
                     }
                 }
 
-                if (capabilities.isEnabled(BridgeCapabilityRegistry.CAP_ROUTE_POLYLINE_READ)) {
-                    polyPoints = extractRemainingPolyline(wjl);
-                    if (!polyPoints.isEmpty()) {
-                        polyEncoded = PolylineUtils.encodePolyline(polyPoints, PolylineUtils.MAX_ENCODED_POINTS);
+                if (includePolyline && capabilities.isEnabled(BridgeCapabilityRegistry.CAP_ROUTE_POLYLINE_READ)) {
+                    Object uib = readRemainingPolylineContainer(wjl);
+                    if (uib != null) {
+                        if (uib == lastPolylineUibRef.get()) {
+                            polyPoints = lastPolylinePoints;
+                            polyEncoded = lastPolylineEncoded;
+                        } else {
+                            polyPoints = extractRemainingPolylineFromContainer(uib);
+                            if (!polyPoints.isEmpty()) {
+                                polyEncoded = PolylineUtils.encodePolyline(polyPoints, PolylineUtils.MAX_ENCODED_POINTS);
+                            }
+                            lastPolylineUibRef = new WeakReference<>(uib);
+                            lastPolylinePoints = polyPoints;
+                            lastPolylineEncoded = polyEncoded;
+                        }
                     }
                 }
             }
@@ -2610,10 +2638,22 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
         }
     }
 
-    private static List<PolylineUtils.LatLon> extractRemainingPolyline(Object wjl) {
+    private static Object readRemainingPolylineContainer(Object wjl) {
         try {
             Method fMethod = resolveMethod(wjl.getClass(), "f", float.class);
-            Object uib = fMethod.invoke(wjl, -1.0f);
+            return fMethod.invoke(wjl, -1.0f);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static List<PolylineUtils.LatLon> extractRemainingPolyline(Object wjl) {
+        Object uib = readRemainingPolylineContainer(wjl);
+        return uib != null ? extractRemainingPolylineFromContainer(uib) : Collections.emptyList();
+    }
+
+    private static List<PolylineUtils.LatLon> extractRemainingPolylineFromContainer(Object uib) {
+        try {
             if (uib == null) return Collections.emptyList();
             int count = readIntMethod(uib, "a", 0);
             if (count <= 0) return Collections.emptyList();
@@ -2898,30 +2938,74 @@ class MapsRuntimeBridge implements CommandRouter.CommandBackend {
     }
 
     private static Field resolveField(Class<?> cls, String name) throws NoSuchFieldException {
+        ConcurrentHashMap<String, Object> classMap = FIELD_CACHE.get(cls);
+        if (classMap == null) {
+            classMap = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Object> existing = FIELD_CACHE.putIfAbsent(cls, classMap);
+            if (existing != null) classMap = existing;
+        }
+        Object cached = classMap.get(name);
+        if (cached != null) {
+            if (cached == REFLECTION_MISSING) {
+                throw new NoSuchFieldException(cls.getName() + "." + name);
+            }
+            return (Field) cached;
+        }
         Class<?> cur = cls;
         while (cur != null) {
             try {
                 Field f = cur.getDeclaredField(name);
                 f.setAccessible(true);
+                classMap.put(name, f);
                 return f;
             } catch (NoSuchFieldException ignored) {
                 cur = cur.getSuperclass();
             }
         }
+        classMap.put(name, REFLECTION_MISSING);
         throw new NoSuchFieldException(cls.getName() + "." + name);
     }
 
     private static Method resolveMethod(Class<?> cls, String name, Class<?>... params) throws NoSuchMethodException {
+        boolean noArgs = params == null || params.length == 0;
+        ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> rootCache =
+                noArgs ? NO_ARG_METHOD_CACHE : ARG_METHOD_CACHE;
+        ConcurrentHashMap<String, Object> classMap = rootCache.get(cls);
+        if (classMap == null) {
+            classMap = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Object> existing = rootCache.putIfAbsent(cls, classMap);
+            if (existing != null) classMap = existing;
+        }
+        String key;
+        if (noArgs) {
+            key = name;
+        } else {
+            StringBuilder sb = new StringBuilder(name).append('(');
+            for (int i = 0; i < params.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(params[i] != null ? params[i].getName() : "null");
+            }
+            key = sb.append(')').toString();
+        }
+        Object cached = classMap.get(key);
+        if (cached != null) {
+            if (cached == REFLECTION_MISSING) {
+                throw new NoSuchMethodException(cls.getName() + "." + name);
+            }
+            return (Method) cached;
+        }
         Class<?> cur = cls;
         while (cur != null) {
             try {
                 Method m = cur.getDeclaredMethod(name, params);
                 m.setAccessible(true);
+                classMap.put(key, m);
                 return m;
             } catch (NoSuchMethodException ignored) {
                 cur = cur.getSuperclass();
             }
         }
+        classMap.put(key, REFLECTION_MISSING);
         throw new NoSuchMethodException(cls.getName() + "." + name);
     }
 

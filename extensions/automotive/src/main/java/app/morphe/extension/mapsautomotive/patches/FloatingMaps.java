@@ -228,7 +228,7 @@ public final class FloatingMaps {
                 card = new WeakReference<>(activity);
                 reportCard = true;
                 ReportLog.i(TAG, "card created on display " + displayId(activity));
-                ReportBuilder.saveSnapshot(application, true);
+                ReportBuilder.saveSnapshot(application, false);
             }
         }
 
@@ -268,7 +268,7 @@ public final class FloatingMaps {
                 ReportLog.i(TAG, "card closed" + (activity.isFinishing() ? "" : " by the system"));
                 hideWindow("card closed");
                 releaseRetiring();
-                ReportBuilder.saveSnapshot(application, true);
+                ReportBuilder.saveSnapshot(application, false);
                 return;
             }
             inFront.remove(activity);
@@ -375,7 +375,7 @@ public final class FloatingMaps {
                         closePip("guidance ended");
                     }
                 }
-                ReportBuilder.saveSnapshot(application, true);
+                ReportBuilder.saveSnapshot(application, false);
             }
             if (cardRequested && card() == null && now - cardRequestedAt > CARD_START_MS) {
                 // The system dropped the start: the display is released (which destroys whatever it holds), and a later
@@ -781,7 +781,7 @@ public final class FloatingMaps {
             lastInPip = inPip;
             if (inPip) pipEntered++;
             ReportLog.i(TAG, "picture-in-picture " + (inPip ? "entered" : "left"));
-            ReportBuilder.saveSnapshot(application, true);
+            ReportBuilder.saveSnapshot(application, false);
         }
     }
 
@@ -1293,7 +1293,7 @@ public final class FloatingMaps {
         }
         ReportLog.i(TAG, "the system refuses the card on a display of this app (" + text + "): no more tries on this Android version");
         tearDown("card refused");
-        ReportBuilder.saveSnapshot(application, true);
+        ReportBuilder.saveSnapshot(application, false);
     }
 
     /** The stored refusal for this Android version, else null. */
@@ -1376,7 +1376,7 @@ public final class FloatingMaps {
             reportShowing = true;
             shown++;
             ReportLog.i(TAG, "window shown: " + spot);
-            ReportBuilder.saveSnapshot(application, true);
+            ReportBuilder.saveSnapshot(application, false);
         } catch (Throwable error) {
             window = null;
             picture = null;

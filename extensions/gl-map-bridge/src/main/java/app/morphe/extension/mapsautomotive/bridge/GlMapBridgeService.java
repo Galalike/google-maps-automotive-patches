@@ -60,6 +60,8 @@ public final class GlMapBridgeService extends Service {
     private static final AtomicLong SEQUENCE_GEN = new AtomicLong(0L);
     private static final AtomicReference<NavUpdate> PENDING_NAV_UPDATE = new AtomicReference<>();
     private static final AtomicBoolean NAV_UPDATE_SCHEDULED = new AtomicBoolean();
+    private static final AtomicLong LAST_TELEMETRY_RUN_MS = new AtomicLong(0L);
+    private static final long MIN_TELEMETRY_INTERVAL_MS = 500L;
     private static volatile DestinationSnapshot currentDestination;
     private static volatile Application appRef;
     private static volatile String cachedMapsVersionName = "unknown";
@@ -93,7 +95,7 @@ public final class GlMapBridgeService extends Service {
         return t;
     });
 
-    private static final ExecutorService TELEMETRY_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+    private static final ScheduledExecutorService TELEMETRY_EXECUTOR = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "GlMapBridgeTelemetry");
         t.setDaemon(true);
         return t;
@@ -326,22 +328,48 @@ public final class GlMapBridgeService extends Service {
         }
     }
 
+    private static boolean isSessionSubscribedTo(String topic) {
+        Session session;
+        synchronized (STATE_LOCK) {
+            session = activeSession;
+        }
+        return session != null && session.isSubscribedTo(topic);
+    }
+
     private static void scheduleTelemetry() {
+        boolean wantsNav = isSessionSubscribedTo(BridgeStateStore.TOPIC_NAV);
+        boolean wantsEv = isSessionSubscribedTo(BridgeStateStore.TOPIC_EV);
+        if (!wantsNav && !wantsEv) {
+            PENDING_NAV_UPDATE.set(null);
+            return;
+        }
         if (!NAV_UPDATE_SCHEDULED.compareAndSet(false, true)) return;
-        TELEMETRY_EXECUTOR.execute(() -> {
+        long minIntervalMs = Math.max(MIN_TELEMETRY_INTERVAL_MS, STATE_STORE.getTelemetryIntervalMs());
+        long elapsedMs = System.currentTimeMillis() - LAST_TELEMETRY_RUN_MS.get();
+        long delayMs = elapsedMs >= minIntervalMs ? 0L : (minIntervalMs - elapsedMs);
+        TELEMETRY_EXECUTOR.schedule(() -> {
             try {
+                LAST_TELEMETRY_RUN_MS.set(System.currentTimeMillis());
                 NavUpdate pending = PENDING_NAV_UPDATE.getAndSet(null);
                 if (pending == null || !CAPABILITY_REGISTRY.isEnabled(BridgeCapabilityRegistry.CAP_NAV_TELEMETRY)) return;
+                boolean navSub = isSessionSubscribedTo(BridgeStateStore.TOPIC_NAV);
+                boolean evSub = isSessionSubscribedTo(BridgeStateStore.TOPIC_EV);
+                if (!navSub && !evSub) return;
                 Application app = appRef;
-                BridgeStateStore.NavSnapshot snapshot = runtimeBridge.readNavSnapshot(app, pending.state, pending.timestampMs);
+                BridgeStateStore.NavSnapshot snapshot =
+                        runtimeBridge.readNavSnapshot(app, pending.state, pending.timestampMs, navSub);
                 if (snapshot == null) return;
                 BridgeStateStore.NavUpdateDecision decision = STATE_STORE.updateNav(snapshot);
                 if (decision.shouldEmit) {
-                    emitBridgeEvent(BridgeStateStore.TOPIC_NAV, decision.snapshot.toBundle(decision.includePolyline));
-                    BridgeStateStore.EvSnapshot ev =
-                            runtimeBridge.readEvSnapshot(app, pending.state, snapshot, pending.timestampMs);
-                    if (ev != null && STATE_STORE.updateEv(ev)) {
-                        emitBridgeEvent(BridgeStateStore.TOPIC_EV, ev.toBundle());
+                    if (navSub) {
+                        emitBridgeEvent(BridgeStateStore.TOPIC_NAV, decision.snapshot.toBundle(decision.includePolyline));
+                    }
+                    if (evSub) {
+                        BridgeStateStore.EvSnapshot ev =
+                                runtimeBridge.readEvSnapshot(app, pending.state, snapshot, pending.timestampMs);
+                        if (ev != null && STATE_STORE.updateEv(ev)) {
+                            emitBridgeEvent(BridgeStateStore.TOPIC_EV, ev.toBundle());
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -350,7 +378,7 @@ public final class GlMapBridgeService extends Service {
                 NAV_UPDATE_SCHEDULED.set(false);
                 if (PENDING_NAV_UPDATE.get() != null) scheduleTelemetry();
             }
-        });
+        }, delayMs, TimeUnit.MILLISECONDS);
     }
 
     /**

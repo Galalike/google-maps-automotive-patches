@@ -67,15 +67,18 @@ public final class SmoothArrow {
     private static final int MAX_SAMPLES = 512;
 
     private static volatile Boolean on, safeOn;
+    /** Diagnostic 1-minute histogram logging is off by default to avoid render-thread overhead. */
+    private static volatile boolean debugLogging;
 
-    // Guarded by SmoothArrow.class.
-    private static Class<?> elapsedClass;
-    private static Method toMillis;
-    private static boolean toMillisFailed;
+    // Volatile reflection cache so ageMs/fixMs run lock-free on the render thread.
+    private static volatile Class<?> elapsedClass;
+    private static volatile Method toMillis;
+    private static volatile boolean toMillisFailed;
+    // Guarded by SmoothArrow.class (used only for learning and optional debug logging).
     private static final long[] ages = new long[MAX_SAMPLES];
     private static int ageCount, routeCalls, freeCalls, ageClamps, ageIgnored, ageFailures, backClamps, routeSkipped, carRoute,
             carFree;
-    private static double factor = FACTOR_START;
+    private static volatile double factor = FACTOR_START;
     private static long logAt;
 
     /**
@@ -257,10 +260,13 @@ public final class SmoothArrow {
         return factor;
     }
 
-    private static synchronized void countCar(boolean route, long ageMs, boolean back) {
-        if (route) carRoute++;
-        else carFree++;
-        count(route, ageMs, back, false, true);
+    private static void countCar(boolean route, long ageMs, boolean back) {
+        if (!debugLogging) return;
+        synchronized (SmoothArrow.class) {
+            if (route) carRoute++;
+            else carFree++;
+            countLocked(route, ageMs, back, false, true);
+        }
     }
 
     // ---- Age ----
@@ -269,13 +275,17 @@ public final class SmoothArrow {
      * The fix's age in ms, clamped to 0..2.5 s; 0 when the timestamp is unreadable, in the future or more than
      * {@link #MAX_TRUSTED_AGE_MS} old.
      */
-    private static synchronized long ageMs(Object elapsed) {
+    private static long ageMs(Object elapsed) {
         long fixMs = fixMs(elapsed);
         if (fixMs < 0) return 0;
         long age = SystemClock.elapsedRealtime() - fixMs;
         if (age < 0) return 0;
         if (age > MAX_TRUSTED_AGE_MS) {
-            ageIgnored++;
+            if (debugLogging) {
+                synchronized (SmoothArrow.class) {
+                    ageIgnored++;
+                }
+            }
             return 0;
         }
         long max = (long) (MAX_AGE_S * 1000);
@@ -283,14 +293,21 @@ public final class SmoothArrow {
     }
 
     /** The Duration's milliseconds through its toMillis(), looked up once; -1 on any failure. */
-    private static synchronized long fixMs(Object elapsed) {
+    private static long fixMs(Object elapsed) {
         if (elapsed == null || toMillisFailed) return failed();
         try {
-            if (toMillis == null || elapsedClass != elapsed.getClass()) {
-                elapsedClass = elapsed.getClass();
-                toMillis = elapsedClass.getMethod("toMillis");
+            Class<?> cls = elapsed.getClass();
+            Method method = toMillis;
+            if (method == null || elapsedClass != cls) {
+                synchronized (SmoothArrow.class) {
+                    if (toMillis == null || elapsedClass != cls) {
+                        toMillis = cls.getMethod("toMillis");
+                        elapsedClass = cls;
+                    }
+                    method = toMillis;
+                }
             }
-            Object value = toMillis.invoke(elapsed);
+            Object value = method.invoke(elapsed);
             if (value instanceof Long) return (Long) value;
         } catch (Throwable error) {
             toMillisFailed = true;
@@ -300,13 +317,24 @@ public final class SmoothArrow {
     }
 
     private static long failed() {
-        ageFailures++;
+        if (debugLogging) {
+            synchronized (SmoothArrow.class) {
+                ageFailures++;
+            }
+        }
         return -1;
     }
 
     // ---- Log ----
 
-    private static synchronized void count(boolean route, long ageMs, boolean back, boolean skipped, boolean byCar) {
+    private static void count(boolean route, long ageMs, boolean back, boolean skipped, boolean byCar) {
+        if (!debugLogging) return;
+        synchronized (SmoothArrow.class) {
+            countLocked(route, ageMs, back, skipped, byCar);
+        }
+    }
+
+    private static void countLocked(boolean route, long ageMs, boolean back, boolean skipped, boolean byCar) {
         if (route) routeCalls++;
         else freeCalls++;
         if (skipped) routeSkipped++;

@@ -825,7 +825,7 @@ public final class TrafficDelay {
             setChosen(host, part, value);
             toggle.setChecked(value);
             changed.run();
-            ReportBuilder.saveSnapshot(host.getApplicationContext(), true);
+            ReportBuilder.saveSnapshot(host.getApplicationContext(), false);
         });
         return row;
     }
@@ -883,7 +883,7 @@ public final class TrafficDelay {
                 if (value.equals(chosen.get())) return;
                 choose.accept(value);
                 update.run();
-                ReportBuilder.saveSnapshot(host.getApplicationContext(), true);
+                ReportBuilder.saveSnapshot(host.getApplicationContext(), false);
             });
             // The segments share their border: the second overlaps the first by the stroke.
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1);

@@ -302,7 +302,7 @@ public final class AppLanguage {
     private static void saveForLater(Activity activity, String language) {
         boolean saved = save(activity, language);
         ReportLog.i(TAG, "Language set to " + language + " (saved " + saved + ") while switched off, no restart");
-        ReportBuilder.saveSnapshot(activity.getApplicationContext(), true);
+        ReportBuilder.saveSnapshot(activity.getApplicationContext(), false);
         boolean thai = UiDensityPatch.isThai(activity);
         String label = choiceLabel(activity, language);
         new M3.Builder(activity)

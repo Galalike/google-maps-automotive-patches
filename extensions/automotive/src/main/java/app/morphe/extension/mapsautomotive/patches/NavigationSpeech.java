@@ -110,7 +110,7 @@ public final class NavigationSpeech {
 
     // The report screen's process reads the main process's last saved state: saved when this changes.
     private static void saveState() {
-        if (Utils.isContextSet()) ReportBuilder.saveSnapshot(Utils.getContext(), true);
+        if (Utils.isContextSet()) ReportBuilder.saveSnapshot(Utils.getContext(), false);
     }
 
     private static String describe(int mapsChoice) {

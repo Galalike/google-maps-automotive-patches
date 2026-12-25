@@ -122,11 +122,11 @@ public final class WindowRefreshPatch {
             laidOut = true;
             boolean moved = noteDisplays();
             if (!first && width == oldWidth && height == oldHeight) {
-                if (moved) ReportBuilder.saveSnapshot(activity.getApplicationContext(), true);
+                if (moved) ReportBuilder.saveSnapshot(activity.getApplicationContext(), false);
                 return;
             }
             densityDpi = activity.getResources().getConfiguration().densityDpi;
-            ReportBuilder.saveSnapshot(activity.getApplicationContext(), true);
+            ReportBuilder.saveSnapshot(activity.getApplicationContext(), false);
             String reason = (first ? "first layout " : "resized ") + oldWidth + "x" + oldHeight + " -> " + width + "x" + height;
             // Not from inside the layout pass: the request schedules the next traversal.
             main.post(() -> refresh(reason, 0));

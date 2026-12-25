@@ -53,9 +53,11 @@ import app.morphe.extension.shared.Utils;
  */
 final class ReportBuilder {
     static final int SCHEMA = 1, CONSENT_TEXT_VERSION = 9, MAX_COMMENT_CHARS = 2000;
-    /** The main process's last battery and window state is saved at most this often, unless asked for at once. */
+    /** The main process's last battery and window state is saved at most this often via coalesced dirty-flag throttling. */
     private static final long SNAPSHOT_EVERY_MS = 60 * 1000;
     private static long snapshotAt;
+    private static boolean snapshotDirty;
+    private static boolean snapshotScheduled;
     /** One snapshot built and written at a time (see saveSnapshot). */
     private static final Object SNAPSHOT_WRITE = new Object();
     private static final int MAX_LOG_LINES = 2000, LOG_BUDGET_BYTES = 320 * 1024, PROCESS_BUDGET_BYTES = 16 * 1024,
@@ -216,21 +218,31 @@ final class ReportBuilder {
 
     /**
      * From the main process: its BYD battery and window state for reports built in the report screen's
-     * process. At most once a minute, unless [now] (a window change, a new energy model or a setting chosen
-     * in a dialog); written off the calling thread, one snapshot at a time, so the last one written holds
-     * the latest state.
+     * process. Coalesced via dirty flag to write at most once per {@link #SNAPSHOT_EVERY_MS} (60 s);
+     * written off the calling thread, one snapshot at a time, so the last one written holds the latest state.
      */
     static void saveSnapshot(Context context, boolean now) {
+        if (context == null) return;
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         long time = SystemClock.elapsedRealtime();
         synchronized (ReportBuilder.class) {
-            if (!now && snapshotAt != 0 && time - snapshotAt < SNAPSHOT_EVERY_MS) return;
+            snapshotDirty = true;
+            if (snapshotScheduled || (snapshotAt != 0 && time - snapshotAt < SNAPSHOT_EVERY_MS)) return;
+            snapshotScheduled = true;
+            snapshotDirty = false;
             snapshotAt = time;
         }
         Utils.runOnBackgroundThread(() -> {
-            // Built and written under one lock: two writers share the temporary file, and a snapshot built
-            // earlier must not land after a newer one.
-            synchronized (SNAPSHOT_WRITE) {
-                writeSnapshot(context);
+            try {
+                // Built and written under one lock: two writers share the temporary file, and a snapshot built
+                // earlier must not land after a newer one.
+                synchronized (SNAPSHOT_WRITE) {
+                    writeSnapshot(app);
+                }
+            } finally {
+                synchronized (ReportBuilder.class) {
+                    snapshotScheduled = false;
+                }
             }
         });
     }
@@ -469,6 +481,7 @@ final class ReportBuilder {
                 .put("driver_side", DriverSide.report(context))
                 .put("color_scheme", ColorScheme.report(context))
                 .put("buildings_3d", SafeMode.included(SafeMode.BUILDINGS_3D) ? Buildings3d.report() : JSONObject.NULL)
+                .put("map_frame_rate", SafeMode.included(SafeMode.MAP_FRAME_RATE) ? MapFrameRate.report(context) : JSONObject.NULL)
                 .put("speed_limits", SafeMode.included(SafeMode.SPEED_LIMITS) ? SpeedLimits.report() : JSONObject.NULL)
                 .put("oem_settings", SpeedLimits.oemSettings(context))
                 .put("cluster_satellite", ClusterSatellite.report())

@@ -183,7 +183,7 @@ public final class PositionArrow {
             setChosen(host, feature, on);
             toggle.setChecked(on);
             ReportLog.i(TAG, feature + " -> " + (on ? "on" : "off"));
-            ReportBuilder.saveSnapshot(host.getApplicationContext(), true);
+            ReportBuilder.saveSnapshot(host.getApplicationContext(), false);
         });
         return row;
     }
